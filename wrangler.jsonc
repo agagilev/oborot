@@ -12,7 +12,7 @@
     "binding": "ASSETS",
     "html_handling": "none",            // tv.html открывается как tv.html, без переадресаций
     "not_found_handling": "none",
-    "run_worker_first": ["/", "/ws", "/info", "/diag"]   // "/" — подставить главную
+    "run_worker_first": ["/", "/engine.js", "/ws", "/info", "/diag"]   // "/" — главная; engine.js — подставить ent.json
   },
   "durable_objects": {
     "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
