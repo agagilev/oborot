@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Оборот — общий экран</title>
+<link rel="stylesheet" href="style.css">
+<style>
+body{padding:12px;max-width:1900px;margin:0 auto}
+header{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:10px}
+header h1{font-size:26px;font-weight:900}
+.wrap{display:grid;grid-template-columns:minmax(0,1fr) minmax(360px,.62fr);gap:14px;align-items:start}
+@media(max-width:1000px){.wrap{grid-template-columns:1fr}}
+.side{display:grid;gap:12px}
+.wrap .board{max-width:calc(100vh - 84px);margin:0 auto}   /* телевизор 16:9 — поле целиком по высоте */
+.lobby{max-width:900px;margin:30px auto;display:grid;gap:16px}
+.lobby .addr{font-size:clamp(22px,3vw,40px);font-weight:900;font-variant-numeric:tabular-nums}
+.seat{display:flex;align-items:center;gap:12px;padding:12px;border:2px solid var(--line);border-radius:12px;background:#fff;font-size:20px;font-weight:800}
+.seat .dot{width:22px;height:22px}
+.qr{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.qr svg{width:min(42vh,320px);height:auto;background:#fff;border-radius:12px}
+.qrs svg{width:150px;height:auto;background:#fff;border-radius:8px}
+.netcard .warn2{background:#FDE7E4;border:2px solid #C8402E;border-radius:12px;padding:12px;font-weight:700}
+.netcard .ok2{color:#1E7A3C;font-weight:800}.netcard .bad2{color:#C8402E;font-weight:800}
+.netcard .addrs{display:flex;flex-wrap:wrap;gap:8px}.netcard details summary{cursor:pointer;color:var(--muted)}
+.netcard input{font:inherit;padding:8px 10px;border:2px solid var(--line);border-radius:10px;width:220px}
+.viewer{background:#FFF4D6;border:2px solid #E3B21F;border-radius:12px;padding:10px;font-weight:700}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="engine.js"></script>
+<script src="net.js"></script>
+<script src="ui.js"></script>
+<script src="qrcode.js"></script>
+<script>
+"use strict";
+// Ведущий: здесь живут правила. Телефоны присылают действия, ведущий проверяет их движком,
+// сохраняет полное состояние в хабе и рассылает телефонам только изменения.
+const E = Oborot, { el, btn, fmt, toast } = UI;
+const clone = (x) => JSON.parse(JSON.stringify(x));
+// адрес для телефонов: на ESP32 — адрес страницы; на компьютере-хабе общий экран открыт как localhost,
+// поэтому настоящий адрес в сети спрашиваем у хаба (/info)
+let ADDR = location.protocol + '//' + location.host + '/', ADDRS = [];
+// облако: у партии есть код комнаты; открыли общий экран без кода — заводим новую комнату
+const ROOM = OborotNet.ROOM, CLOUD = OborotNet.CLOUD;
+if (CLOUD && !ROOM) location.replace('tv.html?room=' + OborotNet.newRoom());
+if (ROOM) OborotNet.store.set('oborot-room', ROOM);
+const phoneUrl = () => ADDR + OborotNet.withRoom('phone.html');
+// сеть компьютера-хаба (имя Wi-Fi, профиль, адаптеры) — с ESP32 этих полей нет, карточка тогда короче
+let NETI = null, SHOWNET = location.hash === '#net', PHONES = 0, NETMSG = '';
+const IS_LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);   // настраивать сеть можно только на самом компьютере-хабе
+function loadInfo(fresh) {
+  return fetch(OborotNet.withRoom('/info' + (fresh ? '?fresh=1' : ''))).then((r) => r.ok ? r.json() : null).then((j) => {
+    if (j && j.url) { NETI = j; ADDR = j.url; ADDRS = j.urls || [j.url]; if (!netTyping()) render(); } }).catch(() => {});
+}
+function netApi(path, body) {
+  return fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) })
+    .then((r) => r.ok ? r.json() : r.text().then((t) => { throw new Error(t); }));
+}
+const netTyping = () => { const a = document.activeElement; return !!(a && a.tagName === 'INPUT' && a.closest('.netcard')); };
+loadInfo(false);
+setInterval(() => { if ((!G || G.mode !== 'game' || SHOWNET) && !(NETI && NETI.cloud)) loadInfo(false); }, 10000);   // облаку опрос не нужен: телефоны видны по списку связи
+let ONLINE = new Set();   // ключи устройств, которые сейчас на связи (по списку от хаба)
+let G = null, PREV = null, UNDO = [], VIEWER = false, NETS = 'подключаюсь…', NETOK = false, ARMED = 0;
+const trim = (g) => { const c = clone(g); if (c.S) c.S.log = c.S.log.slice(0, 40); return c; };
+
+const net = OborotNet.Net({
+  role: 'host', name: () => 'Общий экран',
+  onStatus(t, ok) { NETS = t; NETOK = ok; paintNet(); },
+  onHost(isHost, m) {
+    if (isHost) { VIEWER = false;
+      G = m.d && m.d.mode ? m.d : { v: 1, mode: 'lobby', seats: [], rounds: 24, S: null };
+      if (G.S) E.load(G.S);
+      PREV = clone(G); publish(true); render(); }
+    else { VIEWER = true; render(); }
+  },
+  onState(g) { if (VIEWER) { G = g; if (G.S) E.load(G.S); render(); } },
+  onAct: handleAct,
+  onRoster(m) { ONLINE = new Set((m.list || []).map((x) => x.key)); PHONES = (m.list || []).filter((x) => x.role === 'player' && x.key).length; if (!netTyping()) render(); },
+});
+
+// ---- рассылка ----
+function publish(full) {
+  if (!net.isHost) return;
+  if (full) { net.send({ t: 'state', d: trim(G) }); PREV = clone(G); return; }   // всем полное (начало, восстановление)
+  G.v++;
+  const d = OborotNet.diff(PREV, G);
+  net.send({ t: 'state', q: 1, d: trim(G) });   // хабу — на хранение и для новых подключений
+  net.send({ t: 'cast', d });                     // телефонам — только изменения
+  PREV = clone(G);
+}
+const reply = (key, rid, err) => net.send({ t: 'to', key, d: { rid, err: err || '' } });
+
+// ---- действия с телефонов ----
+function handleAct(m) {
+  if (!G || VIEWER) return;
+  const key = m.from, d = m.d || {}, rid = m.rid;
+  const err = (t) => reply(key, rid, t);
+  if (d.a === 'join') {
+    const name = String(d.name || '').trim().slice(0, 16), color = +d.color;
+    if (!name) return err('Введите имя');
+    if (G.mode !== 'lobby') return err('Партия уже идёт — выберите себя в списке игроков');
+    if (!(color >= 0 && color < 5)) return err('Выберите цвет');
+    const other = G.seats.find((s) => s.key !== key && s.color === color);
+    if (other) return err('Этот цвет уже у игрока ' + other.name);
+    if (G.seats.some((s) => s.key !== key && s.name.toLowerCase() === name.toLowerCase())) return err('Такое имя уже есть');
+    const s = G.seats.find((x) => x.key === key);
+    if (s) { s.name = name; s.color = color; }
+    else { if (G.seats.length >= 5) return err('За столом уже 5 игроков'); G.seats.push({ key, name, color }); }
+    publish(); render(); return err('');
+  }
+  if (d.a === 'kick') {     // убрать из лобби место, чей телефон не на связи (ушёл, разрядился)
+    if (G.mode !== 'lobby') return err('Убирать можно только до начала партии');
+    if (ONLINE.has(d.key)) return err('Этот игрок на связи — пусть сам нажмёт «Встать из-за стола»');
+    G.seats = G.seats.filter((s) => s.key !== d.key); publish(); render(); return err('');
+  }
+  if (d.a === 'leave') { if (G.mode === 'lobby') { G.seats = G.seats.filter((s) => s.key !== key); publish(); render(); } return err(''); }
+  if (d.a === 'claim') {   // новый телефон садится на место игрока (старый разрядился, перезагрузка и т. п.)
+    if (G.mode !== 'game') return err('Партия ещё не началась');
+    const p = G.S.players[+d.seat]; if (!p) return err('Нет такого места');
+    G.S.players.forEach((q) => { if (q.key === key && q !== p) q.key = ''; });
+    p.key = key; G.note = p.name + ' — новый телефон'; publish(); render(); return err('');
+  }
+  if (d.a === 'g') {
+    if (G.mode !== 'game' || !G.S) return err('Партия не идёт');
+    const pid = G.S.players.findIndex((p) => p.key === key);
+    if (pid < 0) return err('Вы не за столом — выберите себя в списке игроков');
+    const snap = JSON.stringify(G.S);
+    const chk = SBH && SBH.before ? SBH.before(G.S, pid, d.g || {}) : null;   // песочница: сверка прогноза с фактом
+    let r;
+    try { r = E.perform(pid, d.g || {}); } catch (e) { r = 'Ошибка программы: ' + e.message; console.error(e); }
+    if (r) { G.S = JSON.parse(snap); E.load(G.S); return err(r); }
+    UNDO.push(snap); if (UNDO.length > 30) UNDO.shift();
+    G.note = '';
+    if (SBH && SBH.after) SBH.after(G.S, chk);
+    publish(); render(); return err('');
+  }
+  err('Неизвестное действие');
+}
+
+// ---- песочница (sandbox.html): общий экран во фрейме, управление и проверки — из родительского окна ----
+const SBH = (() => { if (!new URLSearchParams(location.search).has('sb')) return null; try { return window.parent.SBX && window.parent.SBX.hooks; } catch (e) { return null; } })();
+if (SBH) window.TV = {
+  get G() { return G; }, E,
+  // правка состояния кнопками разработчика: с отменой, рассылкой телефонам и перерисовкой
+  dev(fn, note) { if (!G || !G.S) return 'Партия не идёт'; const snap = JSON.stringify(G.S); const chk = SBH.before ? SBH.before(G.S) : null;
+    let r; try { r = fn(G.S, E); } catch (e) { r = 'Ошибка: ' + e.message; console.error(e); }
+    if (r) { G.S = JSON.parse(snap); E.load(G.S); return r; }
+    UNDO.push(snap); G.note = note || ''; if (SBH.after) SBH.after(G.S, chk); publish(); render(); return ''; },
+  sel: -1, select(i) { TV.sel = i; render(); },
+  start(o) { G.seats = o.seats; G.rounds = o.rounds; UNDO = [];
+    G.S = E.newGame({ players: o.seats.map((x) => ({ name: x.name, color: x.color, key: x.key })), rounds: o.rounds, seed: (Date.now() ^ (Math.random() * 1e9)) >>> 0, blind: o.blind });
+    G.mode = 'game'; G.note = 'Песочница'; publish(); render(); },
+  undo,
+};
+// клик по клетке поля — выбор клетки в редакторе песочницы
+if (SBH) document.addEventListener('click', (e) => { const c = e.target.closest && e.target.closest('.cell[data-i]'); if (c && SBH.cell) SBH.cell(+c.dataset.i); });
+
+// ---- управление с общего экрана ----
+function startGame() {
+  if (G.seats.length < 2) return toast('Нужно хотя бы 2 игрока', true);
+  const seats = G.seats.slice();
+  G.S = E.newGame({ players: seats.map((s) => ({ name: s.name, color: s.color, key: s.key })), rounds: G.rounds, seed: (Date.now() ^ (Math.random() * 1e9)) >>> 0 });
+  G.mode = 'game'; G.note = ''; UNDO = [];
+  publish(); render();
+}
+function undo() { if (!UNDO.length) return; G.S = JSON.parse(UNDO.pop()); E.load(G.S); G.note = 'Ведущий отменил последнее действие'; publish(); render(); toast('Последнее действие отменено'); }
+function toLobby() { G.mode = 'lobby'; G.S = null; UNDO = []; G.note = ''; publish(); render(); }
+
+// QR-код со ссылкой прямо на страницу игрока: телефон наводит камеру — и он в игре, без набора адреса
+function qrEl(url) {
+  const box = el('div');
+  try { const q = qrcode(0, 'M'); q.addData(url); q.make(); box.innerHTML = q.createSvgTag({ cellSize: 6, margin: 3, scalable: true }); }
+  catch (e) { box.textContent = url; }
+  return box;
+}
+// ---- экран ----
+function paintNet() { const n = document.getElementById('net'); if (n) { n.textContent = (VIEWER ? 'только показ · ' : '') + NETS; n.className = 'net ' + (NETOK ? 'ok' : 'bad'); } }
+function header() {
+  const h = el('header'); const l = el('div', 'row'); l.append(el('h1', null, 'Оборот'));
+  if (G && G.mode === 'game' && G.S) { const S = G.S; l.append(el('span', 'badge', 'Раунд ' + S.round + ' / ' + S.rounds)); }
+  const n = el('span', 'net'); n.id = 'net'; l.append(n);
+  h.append(l);
+  const r = el('div', 'row');
+  if (!VIEWER && G && G.mode === 'game') {
+    const u = btn('Отменить последнее', undo, 'sm'); u.disabled = !UNDO.length; u.title = 'Если игрок ошибся кнопкой'; r.append(u);
+    const nb = btn(Date.now() < ARMED ? 'Точно? Нажмите ещё раз' : 'Новая партия', () => { if (Date.now() < ARMED) { ARMED = 0; toLobby(); return; } ARMED = Date.now() + 4000; render(); setTimeout(render, 4100); }, 'sm');
+    r.append(nb);
+  }
+  if (!VIEWER && G && G.mode === 'game') r.append(btn('Сохранить', saveGame, 'sm'));
+  if (G && G.mode === 'game') r.append(btn(SHOWNET ? 'Сеть ✕' : 'Сеть', () => { SHOWNET = !SHOWNET; if (SHOWNET) loadInfo(true); render(); }, 'sm'));
+  r.append(btn('⛶', () => { const d = document.documentElement; if (!document.fullscreenElement && d.requestFullscreen) d.requestFullscreen().catch(() => {}); else if (document.exitFullscreen) document.exitFullscreen(); }, 'sm'));
+  h.append(r); return h;
+}
+function render() {
+  const app = document.getElementById('app'); app.innerHTML = '';
+  app.append(header());
+  if (VIEWER) app.append(el('div', 'viewer', 'Ведущий уже открыт на другом экране — этот экран только показывает партию.'));
+  if (!G) { app.append(el('div', 'muted', 'Жду хаб…')); return paintNet(); }
+  if (G.mode !== 'game' || !G.S) { app.append(lobbyEl()); return paintNet(); }
+  E.load(G.S); const S = G.S;
+  // оповещения: смена фазы и общие новости — крупной плашкой (новый цикл карт виден в строке «Сыграны»)
+  UI.newEvents(S, 'tv').forEach((e) => { if (e.k === 'phase') UI.phaseBanner(S, e, null); else if (e.k === 'mk') UI.mkBanner(S, e, null); else if (e.k === 'san') UI.sanBanner(S, e, null); });
+  { const pi = E.phaseInfo(); if (pi.next !== 'no' && !S.over) { const nx = E.ECO[S.eco.next]; const w = el('div', 'warn'); w.textContent = '⚠ ' + (pi.next === 'sure' ? 'Со следующего раунда фаза сменится' : 'Со следующего раунда возможна смена фазы (шанс 1 из ' + pi.left + ')') + ': ' + nx.ph + ' «' + nx.n + '» — ' + UI.ecoDesc(nx) + (nx.ph === 'Кризис' && S.sanMode ? '. В начале Кризиса — санация: у кого больше двух объектов, отдаёт банку один' : ''); app.append(w); } }
+  const wrap = el('div', 'wrap');
+  // QR для переподключения телефона — в центре поля, чтобы в правой колонке оставалось место журналу
+  const cq = el('div', 'cqr'); cq.append(qrEl(phoneUrl())); cq.append(el('div', null, 'Телефон отключился или сменился? Наведите камеру и выберите себя в списке «Кто вы?»'));
+  const left = el('div'); left.append(UI.boardEl(S, { center: cq, sel: window.TV && TV.sel })); wrap.append(left);
+  const side = el('div', 'side');
+  const now = el('div', 'card'); now.append(UI.nowEl(S)); if (G.note) now.append(el('div', 'muted', G.note)); side.append(now);
+  if (S.stage === 'auction' && S.auc) { const a = el('div', 'card'); a.append(UI.aucEl(S, -1)); side.append(a); }
+  if (SHOWNET) side.append(netCard());
+  if (S.stage === 'san' && S.san) side.append(sanTv(S));
+  side.append(playersEl(S));
+  if (S.over) side.append(resultEl(S));
+  side.append(feedEl(S));
+  side.append(logEl(S));
+  wrap.append(side); app.append(wrap); paintNet();
+}
+function lobbyEl() {
+  const w = el('div', 'lobby');
+  const c1 = el('div', 'card qr');
+  c1.append(qrEl(phoneUrl()));
+  const t = el('div', 'col'); t.style.flex = '1';
+  t.append(el('div', 'big', 'Наведите камеру телефона на код'));
+  if (ROOM) {   // облако: телефону нужен любой интернет, а не общий Wi-Fi
+    t.append(el('div', 'addr', 'Код комнаты: ' + ROOM));
+    t.append(el('div', 'muted', 'Телефону нужен интернет — Wi-Fi или мобильный. Откроется страница игрока — там имя и цвет фишки.'));
+    t.append(el('div', 'muted', 'Или откройте ' + ADDR.replace(/\/$/, '') + ' → «Я игрок» и введите код ' + ROOM + '.'));
+  } else {
+    const wifi = NETI && NETI.wifiName;
+    t.append(el('div', wifi ? 'big' : 'muted', wifi ? 'Wi-Fi: «' + wifi + '»' : 'Телефон должен быть в той же сети Wi-Fi, что и этот экран.'));
+    t.append(el('div', 'muted', (wifi ? 'Подключите телефон к этой сети. ' : '') + 'Откроется страница игрока — там имя и цвет фишки.'));
+    t.append(el('div', 'muted', 'Или наберите адрес вручную: ' + ADDR));
+  }
+  c1.append(t);
+  w.append(c1);
+  w.append(netCard());
+  const c2 = el('div', 'card col'); c2.append(el('h2', null, 'За столом: ' + G.seats.length + ' из 5'));
+  if (!G.seats.length) c2.append(el('div', 'muted', 'Пока никого'));
+  G.seats.forEach((s, i) => { const d = el('div', 'seat'); const dot = el('span', 'dot'); dot.style.background = UI.PCOL[s.color]; d.append(dot);
+    d.append(el('span', null, (i + 1) + '. ' + s.name)); const sp = el('span'); sp.style.flex = '1'; d.append(sp);
+    const on = ONLINE.has(s.key); const st = el('span', 'net ' + (on ? 'ok' : 'bad'), on ? 'на связи' : 'не в сети'); d.append(st);
+    if (!VIEWER) d.append(btn('Убрать', () => { G.seats = G.seats.filter((x) => x !== s); publish(); render(); }, 'sm'));
+    c2.append(d); });
+  c2.append(el('div', 'muted', 'Порядок ходов — как в списке: первым ходит №1. В партии на 4–5 игроков поздние места получают небольшой стартовый бонус: третий +10, четвёртый +20, пятый +40.'));
+  w.append(c2);
+  if (!VIEWER) {
+    const c3 = el('div', 'card col');
+    if (![20, 24, 28, 32, 36].includes(G.rounds)) G.rounds = 24;   // длины партии по своду правил
+    const sel = el('select');
+    [[20, 'короткая'], [24, 'стандартная'], [28, 'увеличенная'], [32, 'длинная'], [36, 'марафон']].forEach(([v, n]) => { const o = el('option', null, v + (v % 10 >= 2 && v % 10 <= 4 ? ' раунда' : ' раундов') + ' — ' + n); o.value = v; if (v === G.rounds) o.selected = true; sel.append(o); });
+    sel.onchange = () => { G.rounds = +sel.value; publish(); };
+    c3.append(el('div', 'muted', 'Длина партии')); c3.append(sel);
+    const b = btn('Начать партию', startGame, 'pri'); b.disabled = G.seats.length < 2; c3.append(b);
+    w.append(c3);
+  }
+  return w;
+}
+// ---- карточка «Сеть»: к какому Wi-Fi подключаться, не мешает ли брандмауэр, какой адрес показывать телефонам ----
+function netCard() {
+  const c = el('div', 'card col netcard'), N = NETI;
+  const top = el('div', 'row'); top.append(el('h2', null, 'Сеть')); const sp = el('span'); sp.style.flex = '1'; top.append(sp);
+  top.append(el('span', PHONES ? 'ok2' : 'muted', 'Телефонов на связи: ' + PHONES)); c.append(top);
+  if (N && N.cloud) {   // облако: ни Wi-Fi, ни брандмауэр не важны — только код комнаты
+    { const d = el('div', null, 'Партия в облаке, комната '); d.append(el('b', null, ROOM)); c.append(d); }
+    c.append(el('div', 'muted', 'Адрес: ' + ADDR.replace(/\/$/, '') + ' · телефонам нужен любой интернет. Партия хранится в комнате: закрыли экран — откройте эту же ссылку, и игра продолжится.'));
+    const row = el('div', 'row');
+    row.append(btn('Скопировать ссылку для игроков', () => { const u = phoneUrl(); (navigator.clipboard ? navigator.clipboard.writeText(u) : Promise.reject()).then(() => toast('Ссылка скопирована'), () => toast(u)); }, 'sm'));
+    if (!VIEWER && (!G || G.mode !== 'game')) row.append(btn('Новая комната', () => { location.href = 'tv.html?room=' + OborotNet.newRoom(); }, 'sm'));
+    c.append(row); return c;
+  }
+  if (!N) { c.append(el('div', 'muted', 'Адрес для телефонов: ' + ADDR)); return c; }
+  if (!N.pc) { c.append(el('div', 'muted', 'Хаб на плате ESP32. Адрес: ' + ADDR)); return c; }
+  const cur = (N.interfaces || []).find((x) => x.ip === N.ip) || {};
+  const line = el('div'); line.append(el('b', null, N.wifiName ? 'Wi-Fi «' + N.wifiName + '»' : (cur.name || 'Сеть')));
+  if (cur.name && N.wifiName) line.append(el('span', 'muted', ' · адаптер «' + cur.name + '»'));
+  if (N.category) line.append(el('span', N.category === 'Public' ? 'bad2' : 'ok2', N.category === 'Public' ? ' · общедоступная ⚠' : ' · частная ✓'));
+  c.append(line);
+  if (N.category === 'Public') {   // главная причина «телефон не открывает страницу»
+    const w = el('div', 'warn2 col');
+    w.append(el('div', null, 'Windows считает эту сеть «Общедоступной» — брандмауэр может не пускать телефоны.'));
+    w.append(el('div', 'muted', 'Откройте параметры сети → эта сеть Wi-Fi → «Тип сетевого профиля» → «Частная сеть». Потом нажмите «Проверить ещё раз».'));
+    if (IS_LOCAL && N.windows) w.append(btn('Открыть параметры сети Windows', () => netApi('/api/open?what=profile').then((r) => { if (!r.ok) toast(r.msg || 'Не открылось'); }), 'pri'));
+    else w.append(el('div', 'muted', 'Сделать это можно на компьютере, где запущен хаб.'));
+    c.append(w);
+  }
+  { const ad = el('div', null, 'Адрес для телефонов: '); ad.append(el('b', null, ADDR.replace(/\/$/, ''))); c.append(ad); }
+  const other = (N.interfaces || []).filter((x) => x.ip !== N.ip), real = other.filter((x) => !x.virtual), virt = other.filter((x) => x.virtual);
+  const pick = (x) => () => { if (IS_LOCAL) netApi('/api/network', { ip: x.ip, manualIp: '' }).then((j) => { NETI = j; ADDR = j.url; ADDRS = j.urls; render(); }).catch((e) => toast(e.message));
+    else { ADDR = (N.urls || []).find((u) => u.includes('//' + x.ip)) || ADDR; render(); } };
+  const lab = (x) => x.ip + (x.name ? ' — ' + x.name : '') + (x.wifi ? ' (Wi-Fi)' : '');
+  if (real.length) { c.append(el('div', 'muted', 'Код не открывается на телефоне? Другие сети этого компьютера:'));
+    const r = el('div', 'addrs'); real.forEach((x) => r.append(btn(lab(x), pick(x), 'sm'))); c.append(r); }
+  if (virt.length) { const d = el('details'); d.append(el('summary', null, 'Виртуальные и VPN-адаптеры (' + virt.length + ') — телефоны через них обычно не видят хаб'));
+    const r = el('div', 'addrs'); virt.forEach((x) => r.append(btn(lab(x), pick(x), 'sm'))); d.append(r); c.append(d); }
+  const row = el('div', 'row');
+  row.append(btn('Проверить ещё раз', () => { NETMSG = 'Проверяю…'; render(); loadInfo(true).then(() => { NETMSG = ''; render(); }); }, 'sm'));
+  if (IS_LOCAL && N.windows) row.append(btn('Выбрать другую сеть Wi-Fi', () => netApi('/api/open?what=wifi').then((r) => { if (!r.ok) toast(r.msg || 'Не открылось'); }), 'sm'));
+  if (NETMSG) row.append(el('span', 'muted', NETMSG));
+  c.append(row);
+  if (IS_LOCAL) {   // редкие настройки: адрес вручную (если ни один не подходит) и подпись сети для игроков
+    const d = el('details'); d.open = !!(N.manualIp || N.label) || netCard.open; d.ontoggle = () => { netCard.open = d.open; };
+    d.append(el('summary', null, 'Дополнительно: адрес вручную, подпись сети'));
+    const ip = el('input'); ip.placeholder = 'например 192.168.0.105'; ip.value = N.manualIp || '';
+    const lb = el('input'); lb.placeholder = N.wifiAuto ? 'сейчас: ' + N.wifiAuto : 'имя сети для игроков'; lb.value = N.label || '';
+    const f1 = el('div', 'row'); f1.append(el('span', 'muted', 'Адрес компьютера:')); f1.append(ip); d.append(f1);
+    const f2 = el('div', 'row'); f2.append(el('span', 'muted', 'Подпись Wi-Fi для игроков:')); f2.append(lb); d.append(f2);
+    const f3 = el('div', 'row');
+    f3.append(btn('Сохранить', () => netApi('/api/network', { manualIp: ip.value, label: lb.value }).then((j) => { NETI = j; ADDR = j.url; ADDRS = j.urls; toast('Сохранено'); render(); }).catch((e) => toast(e.message)), 'sm pri'));
+    f3.append(btn('Сбросить', () => netApi('/api/network', { manualIp: '', label: '', ip: '' }).then((j) => { NETI = j; ADDR = j.url; ADDRS = j.urls; render(); }).catch((e) => toast(e.message)), 'sm'));
+    d.append(f3); d.append(el('div', 'muted', 'Выбор адреса и подпись запоминаются в hub_config.json рядом с сохранением партии.'));
+    c.append(d);
+  }
+  return c;
+}
+// санация: кто уже выбрал (что именно — тайна до конца), и выбор за игрока без телефона
+function sanTv(S) {
+  const c = el('div', 'card col'); c.append(el('b', null, '🏦 Санация — выбор на телефонах'));
+  S.san.need.forEach((i) => { const p = S.players[i], r = el('div', 'row'); r.append(UI.tag(p)); const done = S.san.pick[i] !== undefined;
+    r.append(el('span', 'muted', done ? ' ✓ выбрал' : ' выбирает…'));
+    if (!done && !VIEWER) r.append(btn('Выбрать за игрока', () => { if (!confirm('Отдать за ' + p.name + ' объект, который ему дешевле всего потерять?')) return; hostAct(i, { a: 'sanPick', pos: E.sanAuto(p) }); }, 'sm'));
+    c.append(r); });
+  c.append(el('div', 'muted', 'Если телефон игрока разрядился, ведущий может выбрать за него — отдастся объект с наименьшей потерей.'));
+  return c;
+}
+// действие ведущего за игрока (санация без телефона): так же с отменой и рассылкой
+function hostAct(pid, a) { const snap = JSON.stringify(G.S); const r = E.perform(pid, a);
+  if (r) { G.S = JSON.parse(snap); E.load(G.S); alert(r); return; }
+  UNDO.push(snap); if (UNDO.length > 30) UNDO.shift(); G.note = ''; publish(); render(); }
+function playersEl(S) {
+  const w = el('div', 'card col');
+  S.players.forEach((p) => {
+    const d = el('div', 'pl' + (p.id === S.active && !S.over ? ' act' : ''));
+    const dot = el('span', 'dot'); dot.style.background = UI.col(p); d.append(dot);
+    d.append(el('div', 'nmx', p.name + (p.bankrupt ? ' — выбыл' : '') + (p.ext ? ' ⚠' : '')));
+    if (!p.bankrupt && !S.over) { const on = p.key && ONLINE.has(p.key); d.append(el('span', 'net ' + (on ? 'ok' : 'bad'), on ? 'на связи' : (p.key ? 'не в сети' : 'нет телефона'))); }
+    const n = E.PROPS.filter((x) => S.props[x].owner === p.id).length;
+    d.append(el('div', 'st', fmt(p.cash) + ' · ' + n + ' пр.' + (p.loans.length ? ' · долг ' + fmt(p.loans.length * 100) : '') + ' · капитал ' + fmt(E.netWorth(p))));
+    w.append(d);
+    if (!p.bankrupt && !S.over) { const pl = UI.playedEl(p); pl.style.margin = '-4px 0 2px 12px'; w.append(pl); }
+  });
+  w.append(el('div', 'muted', 'Наличные · предприятий · долг · чистый капитал'));
+  return w;
+}
+function feedEl(S) {
+  const w = el('div', 'card col'); w.append(el('div', 'sec', 'Лента новостей'));
+  S.feed.forEach((i) => { const c = E.NEWS[i]; const d = el('div'); d.append(el('b', null, c.n + ': ')); d.append(document.createTextNode(c.d)); d.style.fontSize = '14px'; w.append(d); });
+  if (S.lastEv) { const d = el('div', 'muted'); d.textContent = '📢 Последнее рыночное событие (р' + S.lastEv.r + '): «' + S.lastEv.n + '» — ' + S.lastEv.d; w.append(d); }
+  UI.mkList(S).forEach((t) => { const d = el('div'); d.append(el('b', null, 'Действует: ')); d.append(document.createTextNode(t)); d.style.fontSize = '14px'; w.append(d); });
+  return w;
+}
+function resultEl(S) {
+  const w = el('div', 'card col'); w.append(el('h2', null, 'Итоги'));
+  const t = el('table', 't'); t.innerHTML = '<tr><th>Игрок</th><th class="n">Капитал</th><th class="n">Наличные</th></tr>';
+  S.result.forEach((r, i) => { const p = S.players[r.id]; const tr = el('tr'); tr.append(el('td', null, (i === 0 ? '🏆 ' : '') + p.name)); tr.append(el('td', 'n', fmt(r.v))); tr.append(el('td', 'n', fmt(p.cash))); t.append(tr); });
+  w.append(t);
+  w.append(el('div', 'sec', 'Капитал по раундам')); w.append(UI.worthChart(S, 640, 260));
+  w.append(el('div', 'sec', 'Куда шли деньги за партию'));
+  const rows = [['Выручка и управление', ['mgmt', 'rev']], ['Плата клиентов получена', ['feeIn', 'rentIn', 'partIn']], ['Плата клиентов уплачена', ['feeOut', 'rentOut', 'partOut']],
+    ['Содержание', ['upkeep']], ['Налоги', ['taxI', 'taxP']], ['Новости и штрафы', ['newsIn', 'newsOut', 'audit', 'start', 'reserve']],
+    ['Покупки (банк и игроки)', ['buy', 'assetOut']], ['Стройка', ['build']], ['Проценты и надбавки', ['interest', 'premium', 'early']], ['Кредиты: взято − погашено', ['loanIn', 'loanOut']]];
+  const c = el('table', 't'); const hd = el('tr'); hd.append(el('th', null, '')); S.players.forEach((p) => hd.append(el('th', 'n', p.name))); c.append(hd);
+  rows.forEach(([n, ks]) => { const tr = el('tr'); tr.append(el('td', null, n)); S.players.forEach((p) => tr.append(el('td', 'n', UI.sgn(ks.reduce((a, k) => a + ((p.led || {})[k] || 0), 0))))); c.append(tr); });
+  w.append(c);
+  const best = el('div', 'muted'); best.style.fontSize = '14px';
+  best.textContent = S.players.map((p) => { const e = Object.entries(p.pst || {}).map(([pos, x]) => ({ pos: +pos, net: x.inc - x.inv })).sort((a, b) => b.net - a.net);
+    return e.length ? p.name + ': лучшее вложение — ' + E.CELLS[e[0].pos].n + ' (' + UI.sgn(e[0].net) + '), худшее — ' + E.CELLS[e[e.length - 1].pos].n + ' (' + UI.sgn(e[e.length - 1].net) + ')' : p.name + ': вложений нет'; }).join(' · ');
+  w.append(best);
+  if (S.eco.hist && S.eco.hist.length) { const h = el('div', 'muted'); h.textContent = 'Фазы экономики: ' + S.eco.hist.map((x) => 'р' + x.r + ' ' + E.ECO[x.i].ph + ' «' + E.ECO[x.i].n + '»').join(' → '); w.append(h); }
+  w.append(btn('Сохранить партию в файл', saveGame, 'sm'));
+  w.append(el('div', 'muted', 'Подробный отчёт каждого игрока — на его телефоне, раздел «Отчёты».'));
+  return w;
+}
+// Вся партия одним файлом: можно открыть позже, сравнивать партии, прислать на разбор
+function saveGame() {
+  const d = new Date(), z = (n) => String(n).padStart(2, '0');
+  const name = 'oborot-' + d.getFullYear() + z(d.getMonth() + 1) + z(d.getDate()) + '-' + z(d.getHours()) + z(d.getMinutes()) + '.json';
+  const b = new Blob([JSON.stringify(G, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = name; document.body.append(a); a.click(); a.remove();
+}
+function logEl(S) { const w = el('div', 'card'); w.append(el('div', 'sec', 'Журнал')); const l = el('div', 'log');
+  S.log.slice(0, 60).forEach((x) => { const d = el('div'); d.append(el('b', null, 'р' + x.r + ' ')); d.append(document.createTextNode(x.t)); l.append(d); }); w.append(l); return w; }
+window.addEventListener('DOMContentLoaded', render);
+if (!SBH) window.TV = { get G() { return G; }, startGame, undo };   // для тестов; в песочнице TV задан выше
+</script>
+</body>
+</html>

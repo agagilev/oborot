@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Оборот · песочница</title>
+<link rel="stylesheet" href="style.css">
+<style>
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--paper)}
+.top{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:2px solid var(--ink);background:#fff;flex-wrap:wrap}
+.top h1{font-family:Unb,system-ui,sans-serif;font-size:20px;margin:0 8px 0 0}
+.top label{display:flex;align-items:center;gap:5px;font-size:14px}
+.top select{font:inherit;padding:3px 6px;border:1.5px solid var(--ink);border-radius:8px;background:#fff}
+.main{flex:1;display:flex;min-height:0}
+#tv{flex:1;border:0;min-width:0}
+.side{width:430px;display:flex;flex-direction:column;border-left:2px solid var(--ink);background:#fff;min-height:0}
+.tabs{display:flex;gap:4px;padding:6px;border-bottom:1.5px solid var(--line);flex-wrap:wrap;align-items:center}
+.tab{padding:4px 9px;border:2px solid var(--line);border-radius:9px;cursor:pointer;font-weight:700;font-size:13px;background:#fff;display:flex;align-items:center;gap:5px}
+.tab.on{border-color:var(--ink);background:var(--sand)}
+.tab i{width:10px;height:10px;border-radius:50%;display:inline-block}
+.tab .who{font-size:11px;color:#D9542F}
+.phones{flex:1;position:relative;min-height:0}
+.phones iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:none}
+.phones iframe.on{display:block}
+.dock{border-top:2px solid var(--ink);max-height:46%;overflow:auto;padding:8px 10px;display:flex;flex-direction:column;gap:8px}
+.dock h3{margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.dev{display:flex;flex-wrap:wrap;gap:6px}
+.dev button{font-size:12.5px}
+.pair{font-size:13px;color:#2F6FD6;font-weight:700}
+.chk{font-size:13px;border:1.5px solid var(--line);border-radius:9px;padding:6px 8px;line-height:1.35}
+.chk.ok{border-color:#1fa31f;background:#eef8ee}.chk.bad{border-color:#C0392B;background:#fbecea}
+.chk table{border-collapse:collapse;margin-top:4px;font-size:12px}.chk td{padding:1px 8px 1px 0}.chk td.x{color:#C0392B;font-weight:800}
+.empty{color:var(--muted);font-size:13px}
+.ed{display:flex;flex-direction:column;gap:6px;font-size:13px}.ed .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.ed input[type=number]{width:90px;font:inherit;padding:3px 6px;border:1.5px solid var(--ink);border-radius:8px}
+.ed select{font:inherit;padding:3px 6px;border:1.5px solid var(--ink);border-radius:8px;background:#fff}
+.ed .on{background:var(--ink);color:#fff}.ed b{font-size:14px}
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>Оборот · песочница</h1>
+  <label>Игроков <select id="np"><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
+  <label>Раундов <select id="nr"><option>20</option><option selected>24</option><option>28</option><option>32</option><option>36</option></select></label>
+  <label><input type="checkbox" id="blind" checked> ход вслепую</label>
+  <button class="pri sm" id="newg">Новая партия</button>
+  <span class="muted" style="font-size:13px">Вы ходите за всех: справа — телефон того, чей сейчас ход. Партия хранится в этом браузере.</span>
+</div>
+<div class="main">
+  <iframe id="tv" src="tv.html?sb"></iframe>
+  <div class="side">
+    <div class="tabs" id="tabs"></div>
+    <div class="phones" id="phones"></div>
+    <div class="dock">
+      <h3>Ход</h3>
+      <div class="dev" id="dev"></div>
+      <div class="pair" id="phase" style="color:var(--ink)"></div>
+      <div class="pair" id="pair"></div>
+      <h3 id="plh">Игрок</h3>
+      <div id="pled" class="ed"></div>
+      <h3>Клетка</h3>
+      <div id="celled" class="ed"><div class="empty">Нажмите клетку на поле — здесь можно сменить владельца, уровень, залог или поставить фишку.</div></div>
+      <h3>Сверка прогноза с фактом</h3>
+      <div id="checks"><div class="empty">Здесь появится сравнение, когда кто-то пройдёт «Отчётный период».</div></div>
+    </div>
+  </div>
+</div>
+<script>
+"use strict";
+// ======== хаб внутри страницы: тот же протокол, что у hub_emulator.py и ESP32 ========
+const SAVE = 'oborot-sandbox';
+const HUB = { peers: [], host: null, state: null, seq: 0 };
+try { HUB.state = localStorage.getItem(SAVE); } catch (e) {}
+function deliver(p, obj) { const s = JSON.stringify(obj); setTimeout(() => { try { p.sock.onmessage && p.sock.onmessage({ data: s }); } catch (e) {} }, 0); }
+const stateMsg = (t) => ({ t, seq: HUB.seq, d: HUB.state ? JSON.parse(HUB.state) : null });
+function roster() { const list = HUB.peers.map((p) => ({ role: p.role, name: p.name, key: p.key })); HUB.peers.forEach((p) => deliver(p, { t: 'roster', host: !!HUB.host, list })); }
+function drop(p) { const i = HUB.peers.indexOf(p); if (i < 0) return; HUB.peers.splice(i, 1); if (HUB.host === p) HUB.host = null; roster(); }
+function handle(p, raw) {
+  let d; try { d = JSON.parse(raw); } catch (e) { return; }
+  const t = d.t || '';
+  if (t === 'ping') return deliver(p, { t: 'pong', ts: d.ts });
+  if (t === 'hello') {
+    p.key = d.key || ''; p.name = d.name || ''; const want = d.role || 'player'; p.role = want === 'host' ? 'view' : want;
+    if (want === 'host' && !HUB.host) { deliver(p, { t: 'welcome', role: 'host', seq: HUB.seq }); HUB.host = p; p.role = 'host'; deliver(p, stateMsg('restore')); }
+    else { const w = { t: 'welcome', role: p.role, seq: HUB.seq }; if (want === 'host') w.hostBusy = true; deliver(p, w); if (HUB.state) deliver(p, stateMsg('state')); }
+    return roster();
+  }
+  if (t === 'sync') { if (HUB.state) deliver(p, stateMsg('state')); return; }
+  if (t === 'act') { if (!HUB.host) return deliver(p, { t: 'err', rid: d.rid || 0, msg: 'Общий экран ещё загружается' }); d.from = p.key; d.name = p.name; return deliver(HUB.host, d); }
+  if (p !== HUB.host) return deliver(p, { t: 'err', rid: d.rid || 0, msg: 'Только ведущий' });
+  if (t === 'state') { HUB.state = JSON.stringify(d.d); HUB.seq++; try { localStorage.setItem(SAVE, HUB.state); } catch (e) {} if (!d.q) HUB.peers.forEach((x) => deliver(x, stateMsg('state'))); setTimeout(paint, 0); return; }
+  if (t === 'cast') { HUB.peers.forEach((x) => { if (x !== HUB.host) deliver(x, { t: 'delta', d: d.d }); }); return; }
+  if (t === 'to') { HUB.peers.forEach((x) => { if (x.key === d.key) deliver(x, { t: 'msg', d: d.d }); }); return; }
+}
+// «сокет» для фрейма: net.js пользуется им вместо WebSocket, когда страница открыта с ?sb
+function socket(win) {
+  const p = { role: 'player', key: '', name: '', sock: null };
+  const sock = { readyState: 1, onopen: null, onclose: null, onmessage: null, onerror: null,
+    send(s) { setTimeout(() => handle(p, s), 0); }, close() { sock.readyState = 3; drop(p); } };
+  p.sock = sock; HUB.peers.push(p);
+  try { win.addEventListener('unload', () => drop(p)); } catch (e) {}
+  setTimeout(() => sock.onopen && sock.onopen(), 0);
+  return sock;
+}
+
+// ======== сверка прогноза с фактом ========
+const NAMES = ['Красный', 'Синий', 'Жёлтый', 'Зелёный', 'Чёрный'];
+const F = [['mgmt', 'Управление'], ['rev', 'Выручка'], ['upkeep', 'Содержание'], ['interest', 'Проценты'], ['investor', 'Инвестор']];
+const fmt = (v) => (v < 0 ? '−' : '') + Math.abs(v).toLocaleString('ru-RU').replace(/ /g, ' ');
+const sgn = (v) => (v >= 0 ? '+' : '−') + fmt(Math.abs(v));
+const netOf = (q) => q.mgmt + q.rev - q.upkeep - q.interest - q.investor;
+let TURN = {}, CHECKS = [];
+const hooks = {
+  before(S) { const E = tvE(); return { lastQ: JSON.stringify(S.lastQ || {}), fc: S.players.map((p) => p.bankrupt ? null : { now: E.quarterCalc(p, false), fin: E.quarterCalc(p, true) }) }; },
+  after(S, b) {
+    const E = tvE(), old = JSON.parse(b.lastQ);
+    for (const id in (S.lastQ || {})) {
+      const q = S.lastQ[id]; if (JSON.stringify(q) === JSON.stringify(old[id]) || !q.q || !b.fc[id]) continue;
+      const exp = q.final ? b.fc[id].fin : b.fc[id].now, act = q.q, p = S.players[id];
+      const t0 = TURN[id] && TURN[id].r === S.round && !q.final ? TURN[id].q : null;
+      CHECKS.unshift({ r: q.r, name: p.name, final: q.final, exp, act, t0 });
+    }
+    // прогноз в начале хода — то, что игрок видел, пока выбирал карты
+    if (S.stage === 'card' && !S.over) { const p = S.players[S.active]; if (!TURN[p.id] || TURN[p.id].r !== S.round) TURN[p.id] = { r: S.round, q: E.quarterCalc(p, false) }; }
+    paintChecks();
+  },
+};
+window.SBX = { socket, hooks };
+function paintChecks() {
+  const w = document.getElementById('checks'); if (!CHECKS.length) return;
+  w.innerHTML = '';
+  CHECKS.slice(0, 30).forEach((c) => {
+    const bad = F.filter(([k]) => (c.exp[k] || 0) !== (c.act[k] || 0)), d = document.createElement('div');
+    d.className = 'chk ' + (bad.length ? 'bad' : 'ok');
+    let h = '<b>Раунд ' + c.r + ' · ' + c.name + (c.final ? ' · финальный' : '') + ':</b> прогноз ' + sgn(netOf(c.exp)) + ', факт ' + sgn(netOf(c.act)) + (bad.length ? ' ✗' : ' ✓');
+    if (c.t0 && netOf(c.t0) !== netOf(c.exp)) h += '<br><span class="muted">В начале хода прогноз был ' + sgn(netOf(c.t0)) + ' — изменилось за ход (стройка, покупки, кредиты).</span>';
+    h += '<table><tr><td></td><td class="muted">прогноз</td><td class="muted">факт</td></tr>' + F.map(([k, n]) => '<tr><td>' + n + '</td><td>' + fmt(c.exp[k] || 0) + '</td><td' + ((c.exp[k] || 0) !== (c.act[k] || 0) ? ' class="x"' : '') + '>' + fmt(c.act[k] || 0) + '</td></tr>').join('') + '</table>';
+    d.innerHTML = h; w.append(d);
+  });
+}
+
+// ======== общий экран, телефоны, кнопки ========
+const tvWin = () => document.getElementById('tv').contentWindow;
+const tvE = () => tvWin().Oborot;
+const TV = () => tvWin().TV;
+const COLS = ['#C93A3A', '#2F6FD6', '#E0B422', '#2E8B57', '#2B2B2B'];
+let FOLLOW = true, SHOWN = 0, NPH = 0;
+function curG() { try { return HUB.state ? JSON.parse(HUB.state) : null; } catch (e) { return null; } }
+function ensurePhones(n) {
+  const box = document.getElementById('phones');
+  for (let i = NPH; i < n; i++) { const f = document.createElement('iframe'); f.src = 'phone.html?sb&key=sb' + i; f.id = 'ph' + i; box.append(f); }
+  NPH = Math.max(NPH, n);
+}
+function paint() {
+  const G = curG(), tabs = document.getElementById('tabs'); tabs.innerHTML = '';
+  if (!G || G.mode !== 'game' || !G.S) { tabs.innerHTML = '<span class="empty">Нажмите «Новая партия».</span>'; return; }
+  const S = G.S, E = tvE(); ensurePhones(S.players.length);
+  let who = S.active; try { who = E.who(); } catch (e) {}   // движок общего экрана уже держит текущую партию
+  if (FOLLOW && !S.over) SHOWN = who;
+  S.players.forEach((p, i) => { const t = document.createElement('div'); t.className = 'tab' + (i === SHOWN ? ' on' : '');
+    t.innerHTML = '<i style="background:' + ((tvWin().UI && tvWin().UI.PCOL) ? tvWin().UI.PCOL[p.color] : COLS[p.color]) + '"></i>' + p.name + (i === who && !S.over ? ' <span class="who">ходит</span>' : '');
+    t.onclick = () => { FOLLOW = false; SHOWN = i; paint(); }; tabs.append(t); });
+  const f = document.createElement('label'); f.style.cssText = 'font-size:12px;margin-left:auto;display:flex;gap:4px;align-items:center';
+  f.innerHTML = '<input type="checkbox"' + (FOLLOW ? ' checked' : '') + '> за ходом'; f.querySelector('input').onchange = (e) => { FOLLOW = e.target.checked; paint(); }; tabs.append(f);
+  for (let i = 0; i < NPH; i++) document.getElementById('ph' + i).classList.toggle('on', i === SHOWN);
+  try { const pi = E.phaseInfo(); document.getElementById('phase').textContent = 'Фаза идёт ' + pi.n + '-й раунд' + (pi.next === 'maybe' ? ' · со следующего раунда смена с шансом 1 из ' + pi.left : pi.next === 'sure' ? ' · со следующего раунда смена наверняка' : ' · смена пока невозможна'); } catch (e) {}
+  paintEd();
+  document.getElementById('pair').textContent = S.stage === 'blind' && S.pair ? 'Подсказка: в паре слева ' + S.pair.c[0] + ', справа ' + S.pair.c[1] + ' (игроки этого не видят)' : '';
+}
+function dev(fn, note) { const tv = TV(); if (!tv) return alert('Общий экран ещё загружается');
+  const r = tv.dev((S, E) => { const res = fn(S, E); if (typeof res === 'string' && res) return res; const t = (res && res.log) || (note || '').replace(/^Песочница: /, ''); if (t) E.devLog(t); return ''; }, note);
+  if (r) alert(r); }
+const PL = () => SHOWN;   // редактор игрока и покупки работают с игроком выбранной вкладки
+const SKIP = (S, E) => { if (S.stage === 'san' && S.san) { for (const i of S.san.need) if (S.san.pick[i] === undefined) { const e = E.perform(i, { a: 'sanPick', pos: E.sanAuto(S.players[i]) }); if (e) return e; } return ''; }
+  S.stage = 'free'; S.pend = null; S.pair = null; S.auc = null; S.aucQueue = []; S.due = []; S.offer = null; S.pickFree = null; S.pickMine = null; S.mq = [];
+  return E.perform(S.active, { a: 'end' }); };
+const DEV = [
+  ['Пропустить ход', 'Ход активного игрока заканчивается без хода фишкой', () => dev((S, E) => SKIP(S, E), 'Ход пропущен')],
+  ['Пропустить раунд', 'Все оставшиеся в раунде ходы пропускаются; в новом раунде может смениться фаза', () => dev((S, E) => { const r0 = S.round; for (let k = 0; k < 6 && S.round === r0 && !S.over; k++) { const e = SKIP(S, E); if (e) return e; } }, 'Раунд пропущен')],
+  ['Отчётный период сейчас', 'Игрок выбранной вкладки проходит «Отчётный период» прямо сейчас (без +50)', () => dev((S, E) => { if (S.players[PL()].bankrupt) return 'Игрок выбыл'; E.devLog(S.players[PL()].name + ': отчётный период вне очереди'); E.devQuarter(PL()); return { log: '' }; }, '')],
+  ['К отчётному периоду', 'Фишка активного игрока встаёт перед стартом так, что любая его карта пройдёт «Отчётный период»', () => dev((S) => {
+    const p = S.players[S.active]; if (S.stage !== 'card') return 'Работает, пока активный игрок выбирает карты';
+    const n = Math.min(...p.hand); p.pos = (40 - n) % 40; }, 'Фишка поставлена перед «Отчётным периодом»')],
+  ['Сменить фазу сейчас', 'Как будто открылась карта «Конъюнктура» — «Смена фазы»; если наступил Кризис — сразу санация', () => dev((S, E) => { if (S.stage === 'san') return 'Сначала закончите санацию'; E.phaseShift(); if (S.sanDue) { S.sanDue = false; E.sanStart(S.stage); } }, 'Фаза сменена вручную')],
+  ['Санация сейчас', 'Как в начале Кризиса: игроки с тремя и больше объектами отдают по одному (выбор на телефонах; «Пропустить ход» выберет за всех)', () => dev((S, E) => { if (S.stage === 'san') return 'Санация уже идёт'; if (!E.sanStart(S.stage)) return 'Отдавать некому: у всех меньше трёх объектов или всё в отраслях с холдингом'; }, 'Санация запущена вручную')],
+  ['Отменить последнее', '', () => { const tv = TV(); tv && tv.undo(); }],
+];
+// ---- редактор игрока и клетки ----
+let SEL = -1;
+hooks.cell = (i) => { SEL = i; const tv = TV(); if (tv) tv.select(i); paintEd(); };
+const h = (tag, attrs, txt) => { const e = document.createElement(tag); Object.assign(e, attrs || {}); if (txt !== undefined) e.textContent = txt; return e; };
+const B = (t, f, title) => { const b = h('button', { className: 'sm', title: title || '' }, t); b.onclick = f; return b; };
+function paintEd() {
+  const G = curG(); const pe = document.getElementById('pled'), ce = document.getElementById('celled');
+  if (!G || !G.S) { pe.innerHTML = ''; return; }
+  const S = G.S, E = tvE(), p = S.players[PL()]; if (!p) return;
+  document.getElementById('plh').textContent = 'Игрок: ' + p.name + (PL() === S.active ? ' (ходит)' : '');
+  pe.innerHTML = '';
+  const fl = p.loans.filter((l) => !l.fixed).length, fx = p.loans.length - fl;
+  let r1 = h('div', { className: 'row' }); r1.append(h('span', {}, 'Наличные ' + fmt(p.cash)));
+  const inp = h('input', { type: 'number', step: 10, value: p.cash }); r1.append(inp);
+  r1.append(B('Задать', () => dev((S) => { const q = S.players[PL()], v = Math.round(+inp.value || 0); q.led.dev = (q.led.dev || 0) + v - q.cash; q.cash = v; return { log: q.name + ': наличные заданы ' + fmt(v) }; }, '')));
+  r1.append(B('+500', () => dev((S) => { const q = S.players[PL()]; q.cash += 500; q.led.dev = (q.led.dev || 0) + 500; return { log: q.name + ': +500 наличными' }; }, '')));
+  r1.append(B('−500', () => dev((S) => { const q = S.players[PL()]; q.cash -= 500; q.led.dev = (q.led.dev || 0) - 500; return { log: q.name + ': −500 наличными' }; }, ''))); pe.append(r1);
+  const r2 = h('div', { className: 'row' }); r2.append(h('span', {}, 'Кредиты: плавающих ' + fl + ', фиксированных ' + fx + (fx ? ' (' + p.loans.filter((l) => l.fixed).map((l) => l.fixed).join(', ') + ')' : '')));
+  r2.append(B('+ плавающий', () => dev((S) => { const q = S.players[PL()]; q.loans.push({ fixed: 0 }); q.cash += 100; q.led.loanIn = (q.led.loanIn || 0) + 100; return { log: q.name + ' берёт кредит 100 по плавающей ставке' }; }, ''), 'Кредит 100 по плавающей ставке, деньги на счёт'));
+  r2.append(B('+ фикс.', () => dev((S, E) => { const q = S.players[PL()], fr = Math.max(5, E.rate() - 5); q.loans.push({ fixed: fr }); q.cash += 100; q.led.loanIn = (q.led.loanIn || 0) + 100; return { log: q.name + ' берёт кредит 100 под фиксированные ' + fr }; }, ''), 'Кредит 100 по фиксированной ставке «текущая − 5»'));
+  r2.append(B('− кредит', () => dev((S) => { const q = S.players[PL()]; if (!q.loans.length) return 'Кредитов нет'; q.loans.pop(); q.cash -= 100; q.led.loanOut = (q.led.loanOut || 0) - 100; return { log: q.name + ' гасит кредит 100 (без процентов)' }; }, ''), 'Погасить последний кредит за 100 (без процентов)'));
+  pe.append(r2);
+  const r3 = h('div', { className: 'row' }); r3.append(h('span', {}, 'Карты в руке: ' + p.hand.join(', ') + ' · клетка «' + E.CELLS[p.pos].n + '»'));
+  r3.append(B('Все 8 карт в руку', () => dev((S) => { const q = S.players[PL()]; q.hand = [2, 3, 4, 5, 6, 7, 8, 9]; q.discard = []; q.reserveUsed = false; return { log: q.name + ': все 8 карт в руке' }; }, '')));
+  pe.append(r3);
+  // клетка
+  if (SEL < 0) return; ce.innerHTML = '';
+  const c = E.CELLS[SEL], st = S.props[SEL];
+  ce.append(h('b', {}, c.n + (c.price ? ' · ' + fmt(c.price) : '') + (c.group ? ' · ' + c.group : '')));
+  const rp = h('div', { className: 'row' }); rp.append(B('Фишку ' + p.name + ' сюда', () => dev((S) => { S.players[PL()].pos = SEL; return { log: 'Фишка ' + S.players[PL()].name + ' переставлена на «' + c.n + '»' }; }, ''), 'Просто переставить фишку, клетка не срабатывает')); ce.append(rp);
+  if (!st) { ce.append(h('div', { className: 'empty' }, 'Эту клетку нельзя купить.')); return; }
+  const ro = h('div', { className: 'row' }); ro.append(h('span', {}, 'Владелец'));
+  const so = h('select'); so.append(h('option', { value: -1 }, 'никто (свободна)')); S.players.forEach((q, i) => so.append(h('option', { value: i }, q.name)));
+  so.value = st.owner; so.onchange = () => dev((S) => { const x = S.props[SEL]; x.owner = +so.value; if (x.owner < 0) { x.level = 0; x.mort = false; } return { log: '«' + c.n + '»: владелец — ' + (x.owner < 0 ? 'никто' : S.players[x.owner].name) + ' (без оплаты)' }; }, ''); ro.append(so);
+  ro.append(B('Купить для ' + p.name + ' за ' + fmt(c.price), () => dev((S) => { const x = S.props[SEL], q = S.players[PL()];
+    if (x.owner >= 0) return x.owner === PL() ? 'Уже принадлежит ' + q.name : 'Клетка занята — сначала смените владельца на «никто»';
+    if (q.cash < c.price) return 'Не хватает денег: нужно ' + c.price; q.cash -= c.price; q.led.buy = (q.led.buy || 0) - c.price; x.owner = PL(); return { log: q.name + ' покупает «' + c.n + '» за ' + fmt(c.price) }; }, ''), 'Как обычная покупка: деньги списываются'));
+  ce.append(ro);
+  if (c.t === 'ent' && st.owner >= 0) {
+    const full = E.GROUPS[c.group].every((x) => S.props[x].owner === st.owner);
+    const rl = h('div', { className: 'row' }); rl.append(h('span', {}, 'Задать уровень без оплаты:'));
+    [0, 1, 2, 3].forEach((L) => { const b = B(L === 3 ? 'холдинг' : String(L), () => dev((S) => { S.props[SEL].level = L; return { log: '«' + c.n + '»: уровень задан ' + (L === 3 ? 'холдинг' : L) + ' (без оплаты)' }; }, ''), L === 3 && !full ? 'Холдинг — только при всей отрасли у одного владельца' : '');
+      if (st.level === L) b.classList.add('on'); if (L === 3 && !full) b.disabled = true; rl.append(b); });
+    ce.append(rl);
+    const maxL = full ? 3 : 2, own = S.players[st.owner], cost = E.buildCost(SEL), rb = h('div', { className: 'row' });
+    const bb = B(st.level >= maxL ? 'Максимум: ' + (maxL === 3 ? 'холдинг' : 'уровень 2 (для холдинга нужна вся отрасль)') : 'Построить уровень ' + (st.level + 1) + ' за ' + fmt(cost) + ' (платит ' + own.name + ', у него ' + fmt(own.cash) + ')',
+      () => dev((S, E) => { const x = S.props[SEL], q = S.players[x.owner]; if (x.level >= maxL) return 'Уже максимальный уровень';
+        const cst = E.buildCost(SEL); if (q.cash < cst) return 'Не хватает денег: нужно ' + cst; q.cash -= cst; q.led.build = (q.led.build || 0) - cst; x.level++; return { log: q.name + ' строит: ' + c.n + ' → уровень ' + x.level + ' за ' + fmt(cst) }; }, ''), 'Как обычная стройка: по цене текущей фазы, деньги владельца');
+    if (st.level >= maxL || own.cash < cost) bb.disabled = true; rb.append(bb); ce.append(rb);
+  }
+  if (st.owner >= 0) { const rm = h('label', { className: 'row' }); const cb = h('input', { type: 'checkbox', checked: !!st.mort }); cb.onchange = () => dev((S) => { S.props[SEL].mort = cb.checked; if (cb.checked) S.props[SEL].level = 0; return { log: '«' + c.n + '»: ' + (cb.checked ? 'в залоге' : 'выкуплено из залога') + ' (без денег)' }; }, '');
+    rm.append(cb); rm.append(h('span', {}, 'в залоге (без денег за залог и выкуп)')); ce.append(rm); }
+  ce.append(h('div', { className: 'empty' }, 'Правки редактора отмечаются в журнале знаком 🛠. Правила они не проверяют (кроме холдинга); отменяются кнопкой «Отменить последнее». Залог и «задать уровень» — без денег.'));
+}
+const dv = document.getElementById('dev');
+DEV.forEach(([n, t, f]) => { const b = document.createElement('button'); b.className = 'sm'; b.textContent = n; b.title = t; b.onclick = f; dv.append(b); });
+document.getElementById('newg').onclick = () => {
+  const tv = TV(); if (!tv) return alert('Общий экран ещё загружается');
+  const G = curG(); if (G && G.mode === 'game' && !confirm('Начать новую партию? Текущая в песочнице пропадёт.')) return;
+  const n = +document.getElementById('np').value;
+  const seats = Array.from({ length: n }, (_, i) => ({ key: 'sb' + i, name: NAMES[i], color: i }));
+  CHECKS = []; TURN = {}; document.getElementById('checks').innerHTML = '<div class="empty">Здесь появится сравнение, когда кто-то пройдёт «Отчётный период».</div>';
+  ensurePhones(n); tv.start({ seats, rounds: +document.getElementById('nr').value, blind: document.getElementById('blind').checked });
+};
+paint();
+</script>
+</body>
+</html>

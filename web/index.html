@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Оборот</title>
+<link rel="stylesheet" href="style.css">
+<style>
+body{padding:16px;max-width:520px;margin:0 auto}
+h1{font-size:34px;font-weight:900;margin:18px 0 6px}
+a.big,div.big{display:block;text-decoration:none;color:var(--ink);background:#fff;border:3px solid var(--ink);border-radius:16px;padding:18px;margin:12px 0}
+a.big b,div.big b{display:block;font-size:22px;margin-bottom:4px}
+a.big span,div.big span{color:var(--muted);font-size:14px}
+a.pri{background:var(--ink);color:#fff}
+a.pri span{color:#ddd}
+</style>
+</head>
+<body>
+<h1>Оборот</h1>
+<div class="muted">Экономическая стратегия без кубиков. Поле, фишки и карты движения — на столе; деньги, кредиты и новости — здесь.</div>
+<div id="cloud" style="display:none">
+<a class="big pri" href="tv.html"><b>Создать партию</b><span>Откройте на телевизоре или ноутбуке: это общий экран, здесь работают правила. Появятся QR-код и код комнаты для телефонов.</span></a>
+<div class="big"><b>Я игрок — войти по коду</b><span>Код комнаты написан на общем экране</span>
+<div style="display:flex;gap:8px;margin-top:10px"><input id="code" maxlength="8" autocomplete="off" autocapitalize="characters" placeholder="KX7P" style="flex:1;font:inherit;font-size:24px;font-weight:900;letter-spacing:.2em;text-transform:uppercase;padding:8px 12px;border:2px solid var(--ink);border-radius:10px">
+<button class="btn pri" id="join">Войти</button></div></div>
+<div id="last"></div>
+</div>
+<a class="big pri" href="phone.html"><b>Я игрок</b><span>Панель игрока на телефоне: имя, цвет, деньги, ходы</span></a>
+<a class="big" href="tv.html"><b>Общий экран</b><span>Открыть на телевизоре или ноутбуке: здесь работают правила, поле и журнал. Нужен один на партию.</span></a>
+<a class="big" href="tv.html#net"><b>Подключение к сети</b><span>Открыть на компьютере-хабе: к какому Wi-Fi подключать телефоны, не мешает ли брандмауэр Windows, какой адрес показывать. Карточка «Сеть» — в лобби общего экрана.</span></a>
+<a class="big" href="sandbox.html"><b>Песочница</b><span>Проверка правил на одном компьютере: ходите за всех, кнопки разработчика, сверка прогноза отчётного периода с фактом. На настоящую партию не влияет.</span></a>
+<div class="muted" style="margin-top:24px">Связь плохая? <a href="test.html">Страница проверки связи</a> · <a href="/diag">состояние хаба</a></div>
+<script>
+// облако (https): партия в «комнате» с кодом — создать, войти по коду или вернуться в последнюю
+let testCloud = false; try { testCloud = localStorage.getItem('oborot-test-cloud') === '1'; } catch (e) {}
+if (location.protocol === 'https:' || testCloud) {
+  document.getElementById('cloud').style.display = '';
+  document.querySelectorAll('body > a.big[href="phone.html"], body > a.big[href="tv.html"], body > a.big[href="tv.html#net"]').forEach((a) => a.remove());
+  let last = ''; try { last = localStorage.getItem('oborot-room') || ''; } catch (e) {}
+  const code = document.getElementById('code'); code.value = last;
+  const go = () => { const v = code.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); if (v.length >= 4) location.href = 'phone.html?room=' + v; };
+  document.getElementById('join').onclick = go; code.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+  if (last) document.getElementById('last').innerHTML = '<a class="big" href="tv.html?room=' + last + '"><b>Продолжить партию ' + last + '</b><span>Последняя комната на этом устройстве — открыть её общий экран</span></a>';
+}
+</script>
+</body>
+</html>

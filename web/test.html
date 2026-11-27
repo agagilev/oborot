@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Оборот — проверка связи</title>
+<style>
+body{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;margin:0;background:#F3EFE6;color:#1B1F24}
+main{max-width:520px;margin:0 auto;padding:14px}
+h1{font-size:20px;margin:6px 0 10px}
+.card{background:#fff;border:2px solid #1B1F24;border-radius:12px;padding:12px;margin-bottom:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{font:inherit;font-weight:700;padding:9px 14px;border-radius:9px;border:2px solid #1B1F24;background:#fff;cursor:pointer}
+button.pri{background:#1B1F24;color:#fff}
+button:disabled{opacity:.4}
+input,select{font:inherit;padding:7px 9px;border:2px solid #1B1F24;border-radius:8px}
+.big{font-size:28px;font-weight:800}
+.muted{color:#6B6A66;font-size:13px}
+.ok{color:#2E8B57}.bad{color:#C0392B}
+table{width:100%;border-collapse:collapse;font-size:14px}td{padding:4px 2px;border-bottom:1px solid #E2DDD2}
+#log{font:12px/1.4 ui-monospace,Consolas,monospace;max-height:180px;overflow:auto;white-space:pre-wrap}
+</style></head><body><main>
+<h1>Оборот · проверка связи</h1>
+<div class="card">
+ <div class="row"><span>Связь:</span><b id="st" class="bad">нет</b><span class="muted" id="role"></span></div>
+ <div class="row" style="margin-top:8px">
+  <input id="name" placeholder="Ваше имя" style="flex:1">
+  <select id="want"><option value="player">Игрок</option><option value="host">Ведущий (телевизор)</option><option value="view">Экран</option></select>
+  <button class="pri" id="go">Подключиться</button>
+ </div>
+</div>
+<div class="card">
+ <div class="muted">Задержка до хаба (раз в 2 с)</div>
+ <div class="row"><span class="big" id="rtt">—</span><span class="muted" id="rttstat"></span></div>
+ <div class="muted" id="seq"></div>
+</div>
+<div class="card" id="actCard">
+ <div class="muted">Действие → ведущий → состояние всем (так будет ходить игра)</div>
+ <div class="row" style="margin-top:6px">
+  <button id="act1">Сделать ход</button>
+  <button id="auto">Автоматически: 2 хода в секунду</button>
+ </div>
+ <div class="row" style="margin-top:6px"><span>Ход → ответ:</span><b id="lat">—</b><span class="muted" id="latstat"></span></div>
+</div>
+<div class="card" id="hostCard" style="display:none">
+ <div class="muted">Вы ведущий: на каждое действие отвечаете состоянием партии размером</div>
+ <div class="row" style="margin-top:6px"><input id="kb" type="number" value="6" min="1" max="24" style="width:70px"> КБ
+  <button id="claim">Стать ведущим</button></div>
+</div>
+<div class="card"><div class="muted">Кто подключён</div><table id="roster"></table></div>
+<div class="card"><div class="muted">Журнал</div><div id="log"></div></div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { } } };
+let key = store.get('oborot-key'); if (!key) { key = Math.random().toString(36).slice(2, 10); store.set('oborot-key', key); }
+$('name').value = store.get('oborot-name') || '';
+let ws = null, role = '', seq = 0, retry = 0, pingT = null, lastPong = 0, autoT = null, rid = 0, pend = {}, autoOn = false;
+const rtts = [], lats = [];
+const stat = a => { if (!a.length) return ''; const s = a.slice().sort((x, y) => x - y); return 'медиана ' + s[Math.floor(s.length / 2)] + ' мс · худшая ' + s[s.length - 1] + ' мс · замеров ' + a.length; };
+const log = m => { const l = $('log'); l.textContent = new Date().toLocaleTimeString() + ' ' + m + '\n' + l.textContent.slice(0, 4000); };
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+let connT = null, reT = null;
+// Переподключение без ожидания: iPhone может минуту «закрывать» мёртвое соединение
+// или висеть в «подключаюсь…» — поэтому старое бросаем сразу и даём новому 5 с.
+function drop(why) {
+ clearInterval(pingT); clearTimeout(connT);
+ if (ws) { ws.onopen = ws.onclose = ws.onmessage = ws.onerror = null; try { ws.close(); } catch (e) {} ws = null; }
+ $('st').textContent = 'нет'; $('st').className = 'bad';
+ const d = Math.min(3000, 300 * 2 ** retry++);
+ log(why + ', повтор через ' + d + ' мс');
+ clearTimeout(reT); reT = setTimeout(connect, d);
+}
+function connect() {
+ clearTimeout(reT);
+ const want = $('want').value, name = $('name').value.trim() || 'Без имени';
+ store.set('oborot-name', name);
+ const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+ try { ws = new WebSocket(url); } catch (e) { drop('ошибка подключения'); return; }
+ $('st').textContent = 'подключаюсь…'; $('st').className = '';
+ connT = setTimeout(() => drop('хаб не ответил за 5 с'), 5000);
+ ws.onopen = () => { clearTimeout(connT); retry = 0; $('st').textContent = 'есть'; $('st').className = 'ok'; log('подключено'); send({ t: 'hello', role: want, key, name }); lastPong = Date.now();
+  send({ t: 'ping', ts: Date.now() });
+  clearInterval(pingT); pingT = setInterval(() => { if (Date.now() - lastPong > 6000) { drop('нет ответа 6 с'); return; } send({ t: 'ping', ts: Date.now() }); }, 2000); };
+ ws.onclose = (e) => drop('разрыв' + (e && e.code ? ' (код ' + e.code + (e.reason ? ', ' + e.reason : '') + ')' : ''));
+ ws.onmessage = e => {
+  const m = JSON.parse(e.data);
+  if (m.t === 'pong') { lastPong = Date.now(); const r = Date.now() - m.ts; rtts.push(r); if (rtts.length > 200) rtts.shift(); $('rtt').textContent = r + ' мс'; $('rttstat').textContent = stat(rtts); }
+  else if (m.t === 'welcome') { role = m.role; $('role').textContent = '· ' + ({ host: 'ведущий', player: 'игрок', view: 'экран' })[role] + (m.hostBusy ? ' (ведущий уже есть)' : ''); $('hostCard').style.display = (want === 'host' || role === 'host') ? '' : 'none'; }
+  else if (m.t === 'restore') { role = 'host'; seq = m.seq; $('role').textContent = '· ведущий'; log('я ведущий, продолжаю с состояния №' + m.seq); }
+  else if (m.t === 'state') { seq = m.seq; $('seq').textContent = 'Состояние партии №' + m.seq + ' · ' + e.data.length + ' байт';
+   const d = m.d || {}; if (d.from === key && pend[d.rid]) { const l = Date.now() - pend[d.rid]; delete pend[d.rid]; lats.push(l); if (lats.length > 200) lats.shift(); $('lat').textContent = l + ' мс'; $('latstat').textContent = stat(lats); } }
+  else if (m.t === 'act' && role === 'host') { // ведущий: отвечаем состоянием нужного размера
+   const pad = 'x'.repeat(Math.max(0, (+$('kb').value || 6) * 1024 - 120));
+   send({ t: 'state', d: { from: m.from, rid: m.rid, name: m.name, n: m.d && m.d.n, pad } });
+  }
+  else if (m.t === 'roster') { $('roster').innerHTML = ''; m.list.forEach(p => { const tr = document.createElement('tr'); [p.name || '—', ({ host: 'ведущий', player: 'игрок', view: 'экран' })[p.role] || p.role, p.key === key ? 'это вы' : ''].forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.append(td); }); $('roster').append(tr); });
+   if (!m.host) log('ведущего нет'); }
+  else if (m.t === 'err') { log('ошибка: ' + m.msg); if (m.rid) delete pend[m.rid]; }
+ };
+}
+function act() { rid++; pend[rid] = Date.now(); send({ t: 'act', rid, d: { n: rid } }); }
+$('go').onclick = () => { if (ws) { ws.onopen = ws.onclose = ws.onmessage = null; try { ws.close(); } catch (e) {} } clearTimeout(connT); retry = 0; connect(); $('go').textContent = 'Переподключиться'; };
+// iPhone усыпляет страницу в фоне: вернулись — проверяем связь сразу
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ws && (ws.readyState !== 1 || Date.now() - lastPong > 4000)) { retry = 0; drop('вернулись на страницу'); } });
+$('act1').onclick = act;
+$('auto').onclick = () => { autoOn = !autoOn; clearInterval(autoT); if (autoOn) autoT = setInterval(act, 500); $('auto').textContent = autoOn ? 'Остановить' : 'Автоматически: 2 хода в секунду'; };
+$('claim').onclick = () => send({ t: 'claim' });
+</script></body></html>

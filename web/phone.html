@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#F4F1EA">
+<title>Оборот — игрок</title>
+<link rel="stylesheet" href="style.css">
+<style>
+body{padding:10px 10px 90px;max-width:560px;margin:0 auto}
+.top{display:flex;align-items:center;gap:10px;justify-content:space-between;margin-bottom:8px}
+.me{display:flex;align-items:center;gap:8px;font-weight:900;font-size:18px;min-width:0}
+.me .dot{width:20px;height:20px}
+.cash{font-size:30px;font-weight:900;font-variant-numeric:tabular-nums;line-height:1}
+.kv{display:grid;grid-template-columns:1fr auto;gap:2px 10px;font-size:14px}
+.kv b{text-align:right;font-variant-numeric:tabular-nums}
+.turn{border-width:3px}
+.turn.mine{border-color:#D9542F;box-shadow:0 0 0 3px rgba(217,84,47,.15)}
+.opt{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;border-bottom:1px solid var(--line)}
+.opt:last-child{border-bottom:0}
+.opt .nm{font-weight:700;font-size:15px;min-width:0}
+.opt .sub{font-size:12px;color:var(--muted)}
+.colors{display:flex;gap:10px;flex-wrap:wrap}
+.cpick{width:46px;height:46px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 0 2px var(--ink);cursor:pointer}
+.cpick.sel{box-shadow:0 0 0 4px var(--ink)}
+.cpick.off{opacity:.2;cursor:not-allowed}
+.bar{position:fixed;z-index:60;left:0;right:0;bottom:0;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(244,241,234,.96);border-top:2px solid var(--ink)}
+.bar .in{max-width:560px;margin:0 auto}
+.busy{opacity:.6;pointer-events:none}
+details summary{font-weight:800;cursor:pointer;padding:6px 0}
+.news{padding:10px;border:2px solid var(--ink);border-radius:12px;background:#fff;text-align:left;font-weight:600;font-size:14px;line-height:1.35}
+.news b{display:block;font-size:15px;margin-bottom:3px}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="engine.js"></script>
+<script src="net.js"></script>
+<script src="ui.js"></script>
+<script>
+"use strict";
+const E = Oborot, { el, btn, fmt, toast } = UI;
+if (OborotNet.ROOM) OborotNet.store.set('oborot-room', OborotNet.ROOM);   // облако: запомнить комнату — при следующем входе код уже подставлен
+let ONLINE = new Set();
+let G = null, NETS = 'подключаюсь…', NETOK = false, BUSY = false, WASMINE = false, PICKCOL = -1, DRAFT = null;
+let PICK = [];   // ход вслепую: две карты, которые игрок собирается предложить
+let DEAL = { kind: 'sell' }, LOT = {}, COUNTER = '', LATER = false, WASASK = false;   // черновики форм: переживают перерисовку экрана
+const store = OborotNet.store;
+const net = OborotNet.Net({
+  role: 'player', name: () => store.get('oborot-name') || '',
+  onStatus(t, ok) { NETS = t; NETOK = ok; paintNet(); },
+  onState(g) { G = g; render(); },
+  onMsg(d) { if (d.err && !d.rid) toast(d.err, true); },
+  onRoster(m) { ONLINE = new Set((m.list || []).map((x) => x.key)); render(); },
+});
+const KEY = net.key;
+// действие → ведущему; пока ждём ответа, кнопки неактивны
+async function send(d) {
+  if (BUSY) return; BUSY = true; render();
+  const r = await net.act(d);
+  BUSY = false; if (r) toast(r, true); render();
+}
+const g = (a) => send({ a: 'g', g: a });
+const myId = () => (G && G.S ? G.S.players.findIndex((p) => p.key === KEY) : -1);
+
+function paintNet() { const n = document.getElementById('net'); if (n) { n.textContent = NETOK ? 'связь есть' : NETS; n.className = 'net ' + (NETOK ? 'ok' : 'bad'); } }
+// пока игрок печатает в форме сделки, экран не перерисовываем — иначе пропадёт клавиатура; догоняем после
+function typing() { const a = document.activeElement; return a && a.closest && a.closest('[data-keep]') && (a.tagName === 'INPUT' || a.tagName === 'SELECT'); }
+document.addEventListener('focusout', () => setTimeout(() => { if (LATER && !typing()) { LATER = false; render(); } }, 50));
+// если отрисовка упала — не оставляем пустой экран: показываем ошибку и кнопку «обновить»
+function render(force) {
+  try { draw(force); }
+  catch (e) { console.error(e); const app = document.getElementById('app'); app.className = '';
+    const c = el('div', 'card col'); c.append(el('div', 'big', 'Ошибка экрана телефона'));
+    c.append(el('div', 'muted', 'Партия не потеряна — она хранится на хабе. Сообщите об ошибке: ' + (e && e.message || e)));
+    c.append(btn('Обновить страницу', () => location.reload(), 'pri wide')); app.append(c); paintNet(); }
+}
+function draw(force) {
+  if (!force && typing()) { LATER = true; paintNet(); return; }
+  const app = document.getElementById('app'); app.innerHTML = '';
+  if (BUSY) app.className = 'busy'; else app.className = '';
+  if (net.needRoom) { app.append(roomEl()); return paintNet(); }
+  if (!G) { app.append(topEl(null)); app.append(el('div', 'card muted', 'Жду данные с хаба… Если долго — проверьте, что открыт общий экран (телевизор).')); return paintNet(); }
+  if (G.mode !== 'game' || !G.S) { app.append(topEl(null)); app.append(lobbyEl()); return paintNet(); }
+  E.load(G.S); const S = G.S; const id = myId();
+  if (id < 0) { app.append(topEl(null)); app.append(claimEl(S)); return paintNet(); }
+  const me = S.players[id];
+  const mine = !S.over && E.who() === id;
+  if (mine && !WASMINE && navigator.vibrate) { try { navigator.vibrate(200); } catch (e) {} }
+  WASMINE = mine;
+  const ask = !!(S.offer && S.offer.wait === id); if (ask && !WASASK && navigator.vibrate) { try { navigator.vibrate([120, 80, 120]); } catch (e) {} } WASASK = ask;
+  app.append(topEl(me));
+  // оповещения: смена фазы, общие новости, свой новый цикл карт
+  UI.newEvents(S, 'ph' + id).forEach((e) => {
+    if (e.k === 'phase') { UI.phaseBanner(S, e, me); buzz([150, 80, 150]); }
+    else if (e.k === 'mk') { UI.mkBanner(S, e, me); buzz(150); }
+    else if (e.k === 'san') { UI.sanBanner(S, e, me); buzz([150, 80, 150]); }
+    else if (e.k === 'sanStart' && S.san && S.san.need.includes(id)) buzz([200, 100, 200]);
+    else if (e.k === 'cycle' && e.pid === id) toast('Новый цикл: все 8 карт снова в руке, резерв карты доступен');
+  });
+  if (E.phaseInfo().next !== 'no' && !S.over && !me.bankrupt) app.append(phaseWarn(S, me));
+  const t = el('div', 'card turn' + (mine ? ' mine' : '')); t.append(UI.nowEl(S));
+  if (G.note) t.append(el('div', 'muted', G.note));
+  if (S.stage === 'san' && S.san) { const box = el('div', 'col'); box.style.marginTop = '10px'; sanEl(S, me, box); t.append(box); }
+  else if (mine) { const box = el('div', 'col'); box.style.marginTop = '10px';
+    if (E.dueOf(me).length) shortfallEl(S, me, box); else actionEl(S, me, box); t.append(box); }
+  if (S.stage === 'blind' && S.pair && S.active === id) { const box = el('div', 'col'); box.style.marginTop = '10px';
+    box.append(el('div', 'muted', 'Вы отдали карты ' + S.pair.c.slice().sort((a, b) => a - b).join(' и ') + '. ' + S.players[S.pair.by].name + ' выбирает одну вслепую.'));
+    box.append(btn('Забрать карты обратно', () => g({ a: 'unpair' }), 'wide')); t.append(box); }
+  if (S.stage === 'auction' && S.auc) { const a = UI.aucEl(S, id); a.style.marginTop = '10px'; t.append(a);
+    if (!mine && !me.bankrupt) t.append(el('div', 'muted', 'Когда дойдёт ваша очередь ставить, здесь появятся кнопки.')); }
+  app.append(t);
+  if (!me.bankrupt && !S.over && id !== S.active && ['card', 'blind'].includes(S.stage)) app.append(reactEl(S, me));
+  if (S.offer && (S.offer.from === id || S.offer.to === id) && !S.over) app.append(offerEl(S, me));
+  if (me.bankrupt) app.append(el('div', 'card', 'Вы выбыли из партии. Можно следить за игрой на общем экране.'));
+  else { app.append(meEl(S, me)); if (!S.over) app.append(forecastEl(S, me)); app.append(entsEl(S, me, mine));
+    if (!S.over) app.append(dealsEl(S, me, mine)); app.append(contractsEl(S, me, mine)); if (!S.over) app.append(movesEl(S, me)); app.append(journalEl(S, me)); }
+  if (!me.bankrupt || S.over) app.append(reportsEl(S, me));
+  app.append(othersEl(S, id));
+  paintNet();
+}
+// облако: страница игрока без кода комнаты — спросить код (его показывает общий экран)
+function roomEl() {
+  const c = el('div', 'card col');
+  c.append(el('div', 'big', 'Код комнаты'));
+  c.append(el('div', 'muted', 'Он крупно написан на общем экране, рядом с QR-кодом. Проще всего — навести камеру на QR-код.'));
+  const inp = el('input'); inp.maxLength = 8; inp.autocapitalize = 'characters'; inp.autocomplete = 'off'; inp.placeholder = 'KX7P';
+  inp.style.cssText = 'font-size:28px;font-weight:900;letter-spacing:.2em;text-transform:uppercase;text-align:center';
+  inp.value = OborotNet.store.get('oborot-room') || '';
+  const go = () => { const v = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); if (v.length < 4) return toast('Код — 4 знака'); location.href = 'phone.html?room=' + v; };
+  inp.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+  c.append(inp); c.append(btn('Войти', go, 'pri wide'));
+  return c;
+}
+function topEl(me) {
+  const d = el('div', 'top'); const l = el('div', 'me');
+  if (me) { const dot = el('span', 'dot'); dot.style.background = UI.col(me); l.append(dot); l.append(el('span', null, me.name)); }
+  else l.append(el('span', null, 'Оборот'));
+  d.append(l);
+  const r = el('div', 'row'); if (me) r.append(el('div', 'cash', fmt(me.cash))); const n = el('span', 'net'); n.id = 'net'; r.append(n);
+  d.append(r); return d;
+}
+// ---- лобби ----
+function lobbyEl() {
+  const w = el('div', 'col');
+  const seat = G.seats.find((s) => s.key === KEY);
+  const c = el('div', 'card col');
+  if (seat) {
+    c.append(el('div', 'big', 'Вы за столом: ' + seat.name));
+    c.append(el('div', 'muted', 'Ждём, пока ведущий начнёт партию на общем экране.'));
+  } else c.append(el('div', 'big', 'Сесть за стол'));
+  const nm = el('input'); nm.placeholder = 'Ваше имя'; nm.maxLength = 16; nm.value = DRAFT !== null ? DRAFT : seat ? seat.name : (store.get('oborot-name') || '');
+  nm.oninput = () => { DRAFT = nm.value; };   // экран перерисовывается при каждом изменении — набранное не теряем
+  c.append(nm);
+  const taken = G.seats.filter((s) => s.key !== KEY).map((s) => s.color);
+  if (PICKCOL < 0) PICKCOL = seat ? seat.color : [0, 1, 2, 3, 4].find((x) => !taken.includes(x));
+  const cols = el('div', 'colors');
+  UI.PCOL.forEach((cc, i) => { const b = el('div', 'cpick' + (i === PICKCOL ? ' sel' : '') + (taken.includes(i) ? ' off' : '')); b.style.background = cc; b.title = UI.CNAME[i];
+    b.onclick = () => { if (taken.includes(i)) return toast('Этот цвет уже занят', true); PICKCOL = i; render(); }; cols.append(b); });
+  c.append(el('div', 'muted', 'Цвет фишки')); c.append(cols);
+  c.append(btn(seat ? 'Сохранить' : 'Сесть за стол', () => { const n = nm.value.trim(); if (!n) return toast('Введите имя', true); store.set('oborot-name', n); DRAFT = null; send({ a: 'join', name: n, color: PICKCOL }); }, 'pri wide'));
+  if (seat) c.append(btn('Встать из-за стола', () => send({ a: 'leave' }), 'sm'));
+  w.append(c);
+  const l = el('div', 'card col'); l.append(el('div', 'sec', 'За столом'));
+  if (!G.seats.length) l.append(el('div', 'muted', 'Пока никого'));
+  G.seats.forEach((s, i) => { const r = el('div', 'row'); const dot = el('span', 'dot'); dot.style.background = UI.PCOL[s.color]; r.append(dot);
+    r.append(el('span', null, (i + 1) + '. ' + s.name + (s.key === KEY ? ' — вы' : ''))); const sp = el('span'); sp.style.flex = '1'; r.append(sp);
+    if (s.key !== KEY) { const on = ONLINE.has(s.key); r.append(el('span', 'net ' + (on ? 'ok' : 'bad'), on ? 'на связи' : 'не в сети'));
+      if (!on) r.append(btn('Убрать', () => send({ a: 'kick', key: s.key }), 'sm')); }
+    l.append(r); });
+  if (G.seats.some((s) => s.key !== KEY && !ONLINE.has(s.key))) l.append(el('div', 'muted', '«Не в сети» — телефон закрыл страницу или уснул. Если игрок вернётся, откроет адрес снова и окажется на своём месте. Если не вернётся — уберите его.'));
+  w.append(l);
+  return w;
+}
+function claimEl(S) {
+  const c = el('div', 'card col'); c.append(el('div', 'big', 'Кто вы?'));
+  c.append(el('div', 'muted', 'Партия уже идёт. Если вы играете в ней с другого телефона или этот телефон перезагружался — выберите себя.'));
+  S.players.filter((p) => !p.bankrupt).forEach((p) => { const b = btn(p.name + (p.key ? '' : ' (без телефона)'), () => send({ a: 'claim', seat: p.id }), 'wide'); b.style.borderColor = UI.col(p); b.style.borderWidth = '3px'; c.append(b); });
+  return c;
+}
+// ---- что может сделать игрок сейчас ----
+function warn(t) { const d = el('div', 'muted'); d.textContent = '⚠ ' + t; d.style.cssText = 'color:#8a4b00;background:#FFF4D6;border:1.5px solid #E3B21F;border-radius:9px;padding:7px 9px'; return d; }
+// трата сверх наличных — только по явному выбору «в кредит»: подпись кнопки говорит, сколько жетонов и под какую ставку
+function crNote(me, sum) {
+  if (me.cash >= sum || !E.afford(me, sum)) return '';
+  const k = Math.ceil((sum - me.cash) / 100), r = G.S.active === me.id && me.atBank ? me.atBank + ' фикс.' : E.rate();
+  return 'в кредит: +' + k + ' × 100 под ' + r;
+}
+function opt(box, name, sub, label, fn, cls, disabled, why) {
+  const d = el('div', 'opt'); const l = el('div'); l.append(el('div', 'nm', name)); if (sub) l.append(el('div', 'sub', sub)); d.append(l);
+  const b = btn(label, fn, cls || 'sm'); if (disabled) { b.disabled = true; if (why) b.title = why; } d.append(b); box.append(d); return b;
+}
+function cellInfo(S, me, pos) {
+  const c = E.CELLS[pos], s = S.props[pos];
+  if (s) { if (s.owner < 0) return 'свободно, цена ' + fmt(c.price);
+    if (s.owner === me.id) return 'ваше предприятие';
+    const f = E.fee(pos, me); return 'владелец ' + S.players[s.owner].name + (f ? ', плата ' + fmt(f) : ', платить нечего'); }
+  return { start: 'отчётный период, точная остановка +50', audit: 'аудит — просто визит', bank: 'банк: льготные кредиты', goaudit: S.taxCheck === 'choice' ? 'налоговая проверка: на аудит или налог и пропуск хода' : 'отправка на аудит',
+    news: 'лента новостей', biz: 'деловой центр', taxI: 'налог на прибыль 10%', taxP: 'налог на имущество' }[c.t] || '';
+}
+function actionEl(S, me, box) {
+  const st = S.stage;
+  if (st === 'taxcheck') { const t = E.taxPAmt(me);
+    box.append(el('div', 'muted', 'Налоговая проверка. Выберите: уйти на «Аудит» (полкруга назад, дальше ходите как обычно) или остаться здесь, заплатить налог на имущество и пропустить следующий ход.'));
+    opt(box, 'Перейти на «Аудит»', 'на клетку 10, без штрафа и без пропуска хода', 'Перейти', () => g({ a: 'taxGo' }), 'sm pri');
+    opt(box, 'Налог на имущество ' + fmt(t) + ' и пропуск хода', me.cash < t ? 'не хватает наличных: у вас ' + fmt(me.cash) : '10 за каждое предприятие и 20 за каждый уровень; остаётесь на клетке 30', 'Заплатить', () => g({ a: 'taxPay' }), 'sm', me.cash < t);
+    return; }
+  if (st === 'audit') { box.append(btn('Заплатить 100 и ходить', () => g({ a: 'auditPay' }), 'pri wide')); box.append(btn('Пропустить движение', () => g({ a: 'auditSkip' }), 'wide')); return; }
+  if (st === 'card') {
+    const pairMode = S.blind && me.hand.length > 1, nb = S.players[E.nextAlive(me.id)];
+    PICK = PICK.filter((n) => me.hand.includes(n));
+    if (pairMode && me.hand.length === 2) PICK = me.hand.slice();
+    box.append(el('div', 'muted', pairMode ? 'Выберите две карты. ' + nb.name + ' не глядя выберет одну из них — ею вы и пойдёте.' : 'Какую карту сыграли? Нажмите её номер.'));
+    const h = el('div', 'hand');
+    for (let n = 2; n <= 9; n++) { const has = me.hand.includes(n); const m = el('div', 'mc' + (has ? '' : ' off') + (PICK.includes(n) ? ' sel' : ''), String(n)); m.style.borderColor = UI.col(me);
+      if (has) m.onclick = pairMode ? () => { PICK = PICK.includes(n) ? PICK.filter((x) => x !== n) : PICK.concat(n).slice(-2); render(true); } : () => g({ a: 'card', n });
+      h.append(m); }
+    box.append(h);
+    if (pairMode) {
+      PICK.forEach((n) => { const to = (me.pos + n) % 40; box.append(el('div', 'muted', 'Карта ' + n + ' → «' + E.CELLS[to].n + '»: ' + cellInfo(S, me, to) + (me.pos + n >= 40 ? ', по пути — отчётный период' : ''))); });
+      const b = btn(PICK.length === 2 ? 'Отдать на выбор: ' + PICK.slice().sort((a, b) => a - b).join(' и ') : 'Выберите ещё ' + (2 - PICK.length) + ' карт' + (PICK.length ? 'у' : 'ы'),
+        () => { const c = PICK.slice(); PICK = []; g({ a: 'pair', cards: c }); }, 'pri wide'); b.disabled = PICK.length !== 2; box.append(b);
+    }
+    if (me.hand.length === 2) box.append(el('div', 'muted', 'Последний ход цикла: обе карты уходят на выбор, оставшаяся не играется — в следующий ход в руку вернутся все 8.'));
+    if (!me.reserveUsed && me.discard.length) {
+      const r = el('div', 'row'); r.append(el('span', 'muted', 'Вернуть карту из сброса за 50:'));
+      [...new Set(me.discard)].sort((a, b) => a - b).forEach((n) => { const b = btn(String(n), () => g({ a: 'reserveCard', n }), 'sm'); b.disabled = me.cash < 50; r.append(b); });
+      box.append(r);
+    }
+    return;
+  }
+  if (st === 'blind') {
+    const p = S.players[S.active];
+    box.append(el('div', 'muted', p.name + ' отдал вам две карты рубашкой вверх. Выберите одну не глядя — этой картой он и пойдёт.'));
+    const h = el('div', 'hand'); h.style.gridTemplateColumns = 'repeat(2,1fr)';
+    [0, 1].forEach((i) => { const m = el('div', 'mc back', '?'); m.style.borderColor = UI.col(p); m.onclick = () => g({ a: 'blind', i }); h.append(m); });
+    box.append(h); return;
+  }
+  if (st === 'confirm') {
+    const to = S.pend.to;
+    box.append(el('div', 'big', 'Карта ' + S.pend.n + ' → «' + E.CELLS[to].n + '»'));
+    box.append(el('div', 'muted', 'Клетка №' + to + ': ' + cellInfo(S, me, to) + (S.pend.from + S.pend.n >= 40 ? '. По пути — отчётный период.' : '')));
+    if (S.pend.blind) box.append(el('div', 'muted', S.players[S.pend.by].name + ' выбрал вслепую карту ' + S.pend.n + '.'));
+    box.append(btn('Фишка здесь — подтверждаю', () => g({ a: 'confirm' }), 'pri wide'));
+    if (!S.pend.blind) box.append(btn('Ошибся картой', () => g({ a: 'back' }), 'wide'));
+    return;
+  }
+  if (st === 'buy') { const c = E.CELLS[me.pos];
+    const cr = crNote(me, c.price);
+    if (!cr) { const b = btn('Купить за ' + fmt(c.price), () => g({ a: 'buy' }), 'pri wide'); if (!E.afford(me, c.price)) b.disabled = true; box.append(b); }
+    else { box.append(el('div', 'muted', 'Наличных ' + fmt(me.cash) + ' — не хватает ' + fmt(c.price - me.cash) + '. Можно взять кредит, добрать деньги (заложить или продать — ниже, в «Моих предприятиях») или отказаться.'));
+      box.append(btn('Купить за ' + fmt(c.price) + ' — ' + cr, () => g({ a: 'buy', credit: true }), 'pri wide')); }
+    box.append(btn('Отказаться — на аукцион', () => g({ a: 'decline' }), 'wide')); return; }
+  if (st === 'auction') { const a = S.auc;
+    box.append(el('div', 'muted', 'Цена по карточке ' + fmt(E.CELLS[a.pos].price) + '. Ставка в кредит допустима в пределах лимита.'));
+    const r = el('div', 'row');
+    [10, 50].forEach((step, i) => { if (i && a.leader < 0) return; const nx = E.aucNext(step); const b = btn('Ставка ' + fmt(nx), () => g({ a: 'bid', step }), i ? '' : 'pri'); b.disabled = !E.afford(me, nx); r.append(b); });
+    r.append(btn('Пас', () => g({ a: 'pass' })));
+    box.append(r); return; }
+  if (st === 'news') { box.append(el('div', 'muted', 'Возьмите одну из трёх карт ленты:'));
+    S.feed.forEach((i, k) => { const c = E.NEWS[i]; const b = el('button', 'news'); b.append(el('b', null, c.n + (c.t ? ' — в резерв' : ''))); b.append(document.createTextNode(c.d)); b.onclick = () => g({ a: 'news', k }); box.append(b); });
+    return; }
+  if (st === 'biz') { const free = E.ENT_POS.filter((x) => S.props[x].owner < 0);
+    if (!free.length) { box.append(el('div', 'muted', 'Свободных предприятий нет.')); box.append(btn('Дальше', () => g({ a: 'bizSkip' }), 'pri wide')); return; }
+    free.forEach((x) => { const c = E.CELLS[x]; const pr = E.c10(c.price * 1.2);
+      const d = el('div', 'opt'); const l = el('div'); l.append(el('div', 'nm', c.n)); l.append(el('div', 'sub', c.group + ' · цена ' + fmt(c.price) + ', через центр ' + fmt(pr))); d.append(l);
+      const r = el('div', 'row'); const cr = crNote(me, pr); const b1 = btn(cr ? 'Купить ' + cr : 'Купить', () => g({ a: 'bizBuy', pos: x, credit: !!cr }), 'sm pri'); b1.disabled = me.ext || !E.afford(me, pr); r.append(b1);
+      r.append(btn('Аукцион', () => g({ a: 'bizAuction', pos: x }), 'sm')); d.append(r); box.append(d); });
+    return; }
+  if (st === 'pickfree') { E.ENT_POS.filter((x) => S.props[x].owner < 0).forEach((x) => { const c = E.CELLS[x]; const pr = E.c10(c.price * .7);
+      const cr = crNote(me, pr); opt(box, c.n, c.group + ' · ' + fmt(pr) + ' вместо ' + fmt(c.price), cr ? 'Купить ' + cr : 'Купить', () => g({ a: 'pickFree', pos: x, credit: !!cr }), 'sm pri', !E.afford(me, pr)); });
+    box.append(btn('Отказаться', () => g({ a: 'skip' }), 'wide')); return; }
+  if (st === 'privat') { box.append(el('div', 'muted', 'Рыночное событие «Приватизация»: выберите, какое свободное предприятие банк выставит на аукцион. Старт — 30% цены, торгуются все, включая вас.'));
+    E.ENT_POS.filter((x) => S.props[x].owner < 0).forEach((x) => { const c = E.CELLS[x]; opt(box, c.n, c.group + ' · цена ' + fmt(c.price) + ', старт ' + fmt(E.c10(c.price * .3)), 'Выбрать', () => g({ a: 'privat', pos: x }), 'sm pri'); });
+    return; }
+  if (st === 'pickmine') { E.ENT_POS.filter((x) => S.props[x].owner === me.id && !S.props[x].mort).forEach((x) => opt(box, E.CELLS[x].n, 'плата клиента ×2 до вашего отчётного периода', 'Выбрать', () => g({ a: 'pickMine', pos: x }), 'sm pri'));
+    box.append(btn('Пропустить', () => g({ a: 'skip' }), 'wide')); return; }
+  if (st === 'free') freeEl(S, me, box);
+}
+// Нехватка денег: игрок сам выбирает, чем добрать, — как в правилах
+function shortfallEl(S, me, box) {
+  const ds = E.dueOf(me), sum = E.dueSum(me), need = Math.max(0, sum - me.cash);
+  box.append(el('div', 'big', 'Нужно заплатить ' + fmt(sum)));
+  ds.forEach((x) => box.append(el('div', 'muted', '• ' + x.why + ' — ' + fmt(x.amount) + (x.to >= 0 ? ' → ' + S.players[x.to].name : ''))));
+  if (need > 0) box.append(warn('Наличных ' + fmt(me.cash) + ', не хватает ' + fmt(need) + '. Выберите сами, чем добрать: кредит, залог, продажа уровней.'));
+  const pay = btn('Заплатить ' + fmt(sum), () => g({ a: 'settle' }), 'pri wide'); pay.disabled = need > 0; box.append(pay);
+  if (need > 0) {
+    box.append(el('div', 'sec', 'Кредит'));
+    const r = el('div', 'row');
+    { const b = btn('Взять 100', () => g({ a: 'borrow' }), 'sm'); b.disabled = E.canBorrow(me) < 1; r.append(b); }
+    if (me.soft > 0) r.append(btn('Льготный 100 под 5%', () => g({ a: 'softloan' }), 'sm'));
+    r.append(el('span', 'muted', E.canBorrow(me) ? 'можно ещё ' + fmt(E.canBorrow(me) * 100) : (me.ext ? 'внешнее управление' : 'лимит исчерпан')));
+    box.append(r);
+    const mineP = E.PROPS.filter((x) => S.props[x].owner === me.id);
+    const lv = mineP.filter((x) => S.props[x].level > 0), mo = mineP.filter((x) => !S.props[x].mort && S.props[x].level === 0);
+    if (lv.length) { box.append(el('div', 'sec', 'Продать уровень банку (за половину цены)'));
+      lv.forEach((x) => opt(box, E.CELLS[x].n, 'уровень ' + S.props[x].level + (S.props[x].level === 3 ? ' — холдинг' : ''), '+' + fmt(E.CELLS[x].up / 2), () => g({ a: 'sell', pos: x }), 'sm')); }
+    if (mo.length) { box.append(el('div', 'sec', 'Заложить'));
+      mo.forEach((x) => { const lock = E.lockedByHolding(x); opt(box, E.CELLS[x].n, lock ? 'в отрасли холдинг — сначала продайте его' : 'выкуп потом за ' + fmt(E.c10(E.CELLS[x].price * .6)), '+' + fmt(E.CELLS[x].mort), () => g({ a: 'mortgage', pos: x }), 'sm', lock); }); }
+    if (me.cash + E.maxRaise(me) < sum) {
+      box.append(warn(me.ext ? 'Даже продав и заложив всё, вы не покроете платёж, а вы уже под внешним управлением — это банкротство.'
+        : 'Даже продав и заложив всё, платёж не покрыть. Банк проведёт реструктуризацию: остальное выдаст кредитом сверх лимита, вы перейдёте под внешнее управление.'));
+      box.append(btn(me.ext ? 'Объявить банкротство' : 'Реструктуризация', () => g({ a: 'restructure' }), 'wide'));
+    }
+  }
+  if (need > 0) box.append(el('div', 'muted', 'Ещё можно продать имущество другому игроку (раздел «Сделки» ниже) или выставить его на торги из карточки предприятия.'));
+  if (S.stage === 'auction' && E.who() === me.id) box.append(btn('Пас на аукционе', () => g({ a: 'pass' }), 'wide'));
+}
+function freeEl(S, me, box) {
+  const bl = E.ENT_POS.filter((x) => E.canBuild(me, x));
+  if (bl.length) { box.append(el('div', 'sec', 'Стройка' + (me.sub ? ' — субсидия: следующий уровень за полцены' : '') + (me.fast ? ' — можно +2 уровня на одном' : '')));
+    bl.forEach((x) => { const cost = E.costOf(me, x); const s = S.props[x];
+      opt(box, E.CELLS[x].n, 'уровень ' + s.level + ' → ' + (s.level + 1) + (s.level === 2 ? ' (холдинг)' : ''), (crNote(me, cost) ? fmt(cost) + ' ' + crNote(me, cost) : fmt(cost)), () => g({ a: 'build', pos: x, credit: !!crNote(me, cost) }), 'sm pri', !E.afford(me, cost)); }); }
+  box.append(el('div', 'sec', 'Кредиты'));
+  const lim = E.limit(me.id), dbt = E.debt(me);
+  box.append(el('div', 'muted', 'Лимит ' + fmt(lim) + ', взято ' + fmt(dbt) + ', ставка ' + E.rate() + '% за квартал на каждые 100' + (me.atBank ? '. Вы в «Банке»: новые кредиты под ' + me.atBank + '% фиксированных' : '')));
+  const r = el('div', 'row');
+  { const b = btn('Взять 100', () => g({ a: 'borrow' }), 'sm'); b.disabled = E.canBorrow(me) < 1; r.append(b); }
+  if (me.loans.length) { const c = E.repayCost(me); const b = btn('Погасить 100 + ' + fmt(c - 100) + ' процентов', () => g({ a: 'repay' }), 'sm'); b.disabled = me.cash < c; r.append(b); }
+  if (me.soft > 0) r.append(btn('Льготный 100 под 5% (ещё ' + me.soft + ')', () => g({ a: 'softloan' }), 'sm'));
+  if (me.atBank && me.loans.some((l) => !l.fixed || l.fixed > me.atBank)) r.append(btn('Рефинансировать под ' + me.atBank + '%', () => g({ a: 'refi' }), 'sm'));
+  box.append(r);
+  { const edge = Math.floor(E.PREMIUM_AT * lim / 100) * 100;   // сколько можно занять без надбавки
+    if (dbt > E.PREMIUM_AT * lim) box.append(warn('Долг выше 60% лимита: в отчётный период каждый кредитный жетон (и фиксированный тоже, кроме льготного) обойдётся на ' + E.PREMIUM + ' дороже. Без надбавки — ' + (edge ? 'долг до ' + fmt(edge) : 'только без долга') + '.'));
+    else if (E.canBorrow(me) > 0 && dbt + 100 > E.PREMIUM_AT * lim) box.append(el('div', 'muted', 'Следующий кредит поднимет долг выше 60% лимита — проценты станут на ' + E.PREMIUM + ' дороже за жетон.'));
+    if (me.loans.length) box.append(el('div', 'muted', 'Гасите до своего отчётного периода — проценты текущей фазы за жетон платятся сразу.')); }
+  if (me.news.length) { box.append(el('div', 'sec', 'Карты в резерве'));
+    me.news.forEach((id) => { const c = E.NEWS.find((x) => x.id === id); const why = E.reserveBlock(me, id); opt(box, c.n, why || c.d, 'Сыграть', () => g({ a: 'play', id }), 'sm', !!why); }); }
+  box.append(el('div', 'muted', 'Залог, выкуп, продажа уровней и торги — в карточках «Мои предприятия». Сделки с игроками и опционы — в разделах ниже.'));
+  const bar = el('div', 'bar'); const inn = el('div', 'in'); inn.append(btn('Завершить ход', () => g({ a: 'end' }), 'pri wide')); bar.append(inn); box.append(bar);
+}
+// ---- моя сводка ----
+function meEl(S, me) {
+  const w = el('div', 'card col');
+  const q = E.quarterCalc(me, false);
+  const kv = el('div', 'kv');
+  const row = (k, v) => { kv.append(el('span', null, k)); kv.append(el('b', null, v)); };
+  row('Кредиты', me.loans.length ? fmt(E.debt(me)) + ' из лимита ' + fmt(E.limit(me.id)) : 'нет, лимит ' + fmt(E.limit(me.id)));
+  if (E.debt(me) > E.PREMIUM_AT * E.limit(me.id)) row('⚠ Долг выше 60% лимита', '+' + E.PREMIUM + ' за жетон');
+  if (me.loans.length) { const fx = me.loans.filter((l) => l.fixed).length; row('Ставка', (me.loans.length - fx ? (me.loans.length - fx) + '× плавающая ' + E.rate() + '%' : '') + (fx ? (me.loans.length - fx ? ', ' : '') + fx + '× фиксированная' : '')); }
+  if (!S.over) row('Ближайший отчётный период', (q.net >= 0 ? '+' : '') + fmt(q.net));
+  row('Капитал', fmt(E.netWorth(me)));
+  UI.mkList(S).forEach((t) => row('📢 ' + t, ''));
+  if (me.ext) row('⚠ Внешнее управление', 'строить и покупать нельзя');
+  w.append(kv);
+  w.append(el('div', 'muted', 'Карты в руке: ' + (me.hand.join(', ') || '—') + ' · сброс: ' + (me.discard.slice().sort((a, b) => a - b).join(', ') || '—')));
+  if (me.news.length) w.append(el('div', 'muted', 'Резерв: ' + me.news.map((id) => E.NEWS.find((x) => x.id === id).n).join(', ')));
+  return w;
+}
+// ---- переговоры: входящее или своё предложение ----
+const PAYER = { sell: 'to', buy: 'from', partSell: 'to', partBuy: 'from', optBuy: 'from', optSell: 'to' };
+function offerMoney(o, me) { const k = PAYER[o.kind]; if (!k) return 'деньги — по контракту, в отчётные периоды';
+  return (o[k] === me.id ? 'вы платите ' : 'вы получаете ') + fmt(o.sum) + ' сразу'; }
+function offerEl(S, me) {
+  const o = S.offer, w = el('div', 'card col offer'); w.setAttribute('data-keep', '');
+  const P = (i) => S.players[i];
+  if (o.wait === me.id) {
+    w.append(el('div', 'big', o.wait === o.to ? '🤝 ' + P(o.from).name + ' предлагает вам' : '↔ ' + P(o.to).name + ' просит другую сумму'));
+    w.append(el('div', null, P(o.from).name + ': ' + E.offerText(o)));
+    w.append(el('div', 'muted', 'Для вас: ' + offerMoney(o, me)));
+    const r = el('div', 'row'); r.append(btn('Принять', () => g({ a: 'offerAccept' }), 'pri')); r.append(btn('Отказаться', () => g({ a: 'offerReject' }))); w.append(r);
+    const c = el('div', 'row'); const inp = el('input'); inp.type = 'number'; inp.inputMode = 'numeric'; inp.step = 10; inp.min = 0; inp.placeholder = 'Другая сумма';
+    inp.value = COUNTER; inp.oninput = () => { COUNTER = inp.value; }; inp.style.flex = '1';
+    c.append(inp); c.append(btn('Предложить свою', () => { const v = +COUNTER; if (!(v >= 0) || COUNTER === '') return toast('Введите сумму', true); COUNTER = ''; g({ a: 'offerCounter', sum: v }); }, 'sm'));
+    w.append(c);
+  } else {
+    w.append(el('div', 'big', '⏳ Ждём ответа ' + P(o.wait).name));
+    w.append(el('div', null, P(o.from).name + ': ' + E.offerText(o)));
+    w.append(el('div', 'muted', 'Для вас: ' + offerMoney(o, me) + '. Предложение снимется, если ход закончится.'));
+    w.append(btn('Отозвать предложение', () => g({ a: 'offerCancel' }), 'sm'));
+  }
+  return w;
+}
+// ---- прогноз отчётного периода: сейчас и после смены фазы ----
+function forecastEl(S, me) {
+  // прогноз — только по текущей фазе: когда она сменится, заранее не известно (фаза длится 3–6 раундов).
+  // В последнем раунде фаза уже не сменится — рядом колонка финального отчётного периода
+  const w = el('div', 'card col'); w.append(el('div', 'sec', 'Прогноз отчётного периода'));
+  const last = S.round >= S.rounds, q1 = E.quarterCalc(me, false), q2 = last ? E.quarterCalc(me, true) : null;
+  const t = el('table', 'fc');
+  const hd = el('tr'); hd.append(el('th', null, '')); hd.append(el('th', null, 'Сейчас: ' + E.eco().ph)); if (last) hd.append(el('th', null, 'Финал (после ' + S.rounds + '-го раунда)')); t.append(hd);
+  const line = (n, f, cls) => { const tr = el('tr', cls || ''); tr.append(el('td', null, n)); tr.append(el('td', null, f(q1))); if (last) tr.append(el('td', null, f(q2))); t.append(tr); };
+  const neg = (v) => v ? '−' + fmt(v) : '0';
+  line('Управление', (q) => '+' + fmt(q.mgmt));
+  line('Выручка', (q) => '+' + fmt(q.rev) + ' (×' + String(q.mult).replace('.', ',') + ')');
+  line('Содержание', (q) => neg(q.upkeep));
+  line('Проценты', (q) => neg(q.interest) + (q.premium ? ' ⚠' : ''));
+  if (q1.rentPay + q1.partPay) line('Аренда и доли', (q) => neg(q.rentPay + q.partPay));
+  if (q1.investor) line('Инвестор', (q) => neg(q.investor));
+  line('Итог', (q) => UI.sgn(q.net), 'tot');
+  w.append(t);
+  if (q1.premium) w.append(el('div', 'muted', '⚠ В процентах есть надбавка за долг выше 60% лимита: ' + fmt(q1.premium) + '.'));
+  if (last) w.append(el('div', 'muted', 'После последнего раунда у всех будет финальный отчётный период — без управленческих 100.'));
+  else w.append(el('div', 'muted', 'Расчёт — по текущей фазе. Если до вашего отчётного периода фаза сменится, считаться будет по новой (следующая — на карте «Прогноз»).'));
+  const d = (40 - me.pos) % 40 || 40;
+  w.append(el('div', 'muted', 'До «Отчётного периода» ' + d + ' кл.' + (me.hand.includes(d) ? ' — карта ' + d + ' приведёт точно (+50)' : '')));
+  return w;
+}
+// ---- мои предприятия: карточки с действиями ----
+const LVN = ['База', 'Расширение', 'Модернизация', 'Холдинг'];
+function entsEl(S, me, mine) {
+  const props = E.PROPS.filter((x) => S.props[x].owner === me.id);
+  const w = el('div', 'card col'); w.append(el('div', 'sec', 'Мои предприятия (' + props.length + ')'));
+  if (!props.length) { w.append(el('div', 'muted', 'Пока нет')); return w; }
+  const owes = E.dueOf(me).length > 0, free = mine && S.stage === 'free' && !owes, raise = mine && (S.stage === 'free' || owes);
+  const m = E.ph().m, eco = E.eco();
+  props.forEach((x) => {
+    const c = E.CELLS[x], s = S.props[x], d = el('div', 'ent' + (s.mort ? ' mort' : ''));
+    const hd = el('div', 'hd'); hd.style.borderLeft = '10px solid ' + (c.t === 'ent' ? UI.GC[c.group] : c.t === 'log' ? '#1B1F24' : '#1E8C90');
+    hd.append(el('span', null, c.n)); hd.append(el('span', 'muted', c.t === 'ent' ? c.group + ' · ' + LVN[s.level] : c.t === 'log' ? 'Логистика' : 'ЖКХ')); d.append(hd);
+    const bd = el('div', 'bd');
+    const tags = el('div', 'tags'); const tg = (t) => tags.append(el('span', null, t));
+    if (s.mort) tg('в залоге — не приносит денег');
+    if (c.t === 'ent' && E.owns(me.id, c.group)) tg('вся отрасль ваша');
+    if (E.lockedByHolding(x) && s.level < 3) tg('в отрасли холдинг');
+    if (me.marketing === x) tg('маркетинг: плата ×2');
+    S.contracts.filter((k) => k.pos === x).forEach((k) => {
+      if (k.kind === 'rent') tg('в аренде у ' + S.players[k.b].name + ' за ' + fmt(k.sum) + '/кв.');
+      if (k.kind === 'part') tg(S.players[k.b].name + ' — партнёр, ' + k.pct + '% выручки');
+      if (k.kind === 'opt') tg('опцион: ' + S.players[k.b].name + ' может выкупить за ' + fmt(k.strike || c.price) + ' до р.' + k.until); });
+    if (tags.childNodes.length) bd.append(tags);
+    const fee = E.fee(x, { id: -1 });
+    if (c.t === 'ent') {
+      bd.append(el('div', null, 'Плата клиента: ' + (s.mort ? '—' : fmt(fee)) + (s.level < 3 ? ' · на уровне ' + (s.level + 1) + ': ' + fmt(E.c10(c.fee[s.level + 1] * m)) : '')));
+      const k = eco.rev[c.group] !== undefined ? eco.rev[c.group] : 1;
+      bd.append(el('div', null, 'Выручка за квартал ≈ ' + fmt(E.c10(c.rev[s.level] * k * m)) + (k !== 1 ? ' (отраслевой эффект ×' + String(k).replace('.', ',') + ')' : '') + ' · содержание ' + fmt(s.level * c.upkeep)));
+    } else if (c.t === 'log') {
+      const n = E.LOGS.filter((p) => S.props[p].owner === me.id && !S.props[p].mort).length;
+      bd.append(el('div', null, 'Плата клиента: ' + (s.mort ? '—' : fmt(fee)) + ' · центров у вас: ' + n + ' · выручка ≈ ' + fmt(E.c10(20 * m))));
+    } else {
+      const both = E.UTILS.every((p) => S.props[p].owner === me.id);
+      bd.append(el('div', null, 'Тариф: 10 × уровни плательщика, не меньше 20' + (both ? ', ×2 — обе службы ваши' : '') + ((S.mk || {}).util ? ', ×2 — индексация' : '') + ' · выручка ≈ ' + fmt(E.c10(20 * m * (eco.util || 1)))));
+    }
+    if (raise) {
+      const acts = el('div', 'acts');
+      if (free && c.t === 'ent' && s.level < 3) { const why = E.buildWhy(me, x); const cost = E.costOf(me, x);
+        const cr = crNote(me, cost); const b = btn('Строить ' + fmt(cost) + (cr ? ' ' + cr : ''), () => g({ a: 'build', pos: x, credit: !!cr }), 'sm pri'); if (why || !E.afford(me, cost)) { b.disabled = true; b.title = why || 'Не хватает денег'; } acts.append(b); }
+      if (s.level > 0) acts.append(btn('Продать уровень +' + fmt(c.up / 2), () => g({ a: 'sell', pos: x }), 'sm'));
+      if (!s.mort && s.level === 0) { const b = btn('Заложить +' + fmt(c.mort), () => g({ a: 'mortgage', pos: x }), 'sm'); if (E.lockedByHolding(x)) { b.disabled = true; b.title = 'В отрасли холдинг'; } acts.append(b); }
+      if (s.mort && free) { const pr = E.c10(c.price * .6); const b = btn('Выкупить ' + fmt(pr), () => g({ a: 'unmortgage', pos: x }), 'sm'); b.disabled = me.cash < pr; acts.append(b); }
+      if (acts.childNodes.length) bd.append(acts);
+    }
+    d.append(bd); w.append(d);
+  });
+  if (!mine) w.append(el('div', 'muted', 'Строить, закладывать и продавать можно в свой ход.'));
+  return w;
+}
+// ---- сделки: предложение игроку и торги ----
+const SUMLBL = { sell: 'Цена, млн', buy: 'Цена, млн', rentOut: 'Аренда за квартал', rentIn: 'Аренда за квартал', partSell: 'Вклад партнёра', partBuy: 'Ваш вклад', optBuy: 'Премия за опцион', optSell: 'Премия за опцион' };
+function dealsEl(S, me, mine) {
+  const w = el('div', 'card col'); w.setAttribute('data-keep', ''); w.append(el('div', 'sec', 'Сделки'));
+  const act = S.players[S.active], owesA = E.dueOf(act).length > 0;
+  const partners = (me.id === S.active ? S.players.filter((q) => q.id !== me.id && !q.bankrupt) : (act.bankrupt ? [] : [act]));
+  let why = '';
+  if (['auction', 'privat'].includes(S.stage)) why = 'Сейчас идут торги — сделки после них.';
+  else if (S.stage !== 'free' && !owesA) why = me.id === S.active ? 'Сделки — после розыгрыша клетки, в свободных действиях.' : act.name + ' ещё разыгрывает ход — сделки, когда он перейдёт к свободным действиям.';
+  else if (S.offer) why = 'Идут переговоры ' + S.players[S.offer.from].name + ' и ' + S.players[S.offer.to].name + ' — новое предложение после ответа.';
+  else if (!partners.length) why = 'Не с кем заключать сделку.';
+  if (why) w.append(el('div', 'muted', why));
+  else {
+    if (me.id !== S.active) w.append(el('div', 'muted', 'Сделку заключают в ход одной из сторон — сейчас можно предложить только ' + act.name + '.'));
+    if (owesA) w.append(el('div', 'muted', act.name + ' добирает деньги на платёж: годятся только сделки, которые приносят ему деньги.'));
+    const f = el('div', 'frm');
+    if (!partners.some((q) => q.id === DEAL.to)) DEAL.to = partners[0].id;
+    const sel = (label, opts, val, on) => { const l = el('label', null, label); const s = el('select'); opts.forEach(([v, n]) => { const o = el('option', null, n); o.value = v; if (String(v) === String(val)) o.selected = true; s.append(o); });
+      s.onchange = () => { on(s.value); render(true); }; l.append(s); f.append(l); return s; };
+    const num = (label, key, def) => { const l = el('label', null, label); const i = el('input'); i.type = 'number'; i.inputMode = 'numeric'; i.step = 10; i.min = 0;
+      if (DEAL[key] === undefined || DEAL[key] === '') DEAL[key] = def; i.value = DEAL[key]; i.oninput = () => { DEAL[key] = i.value; }; l.append(i); f.append(l); };
+    sel('С кем', partners.map((q) => [q.id, q.name]), DEAL.to, (v) => { DEAL.to = +v; DEAL.pos = undefined; });
+    sel('Что', Object.entries(E.OFFER_KINDS), DEAL.kind, (v) => { DEAL.kind = v; DEAL.pos = undefined; DEAL.sum = ''; DEAL.term = ''; DEAL.strike = ''; });
+    const ownerId = E.OFFER_MINE[DEAL.kind] ? me.id : DEAL.to;
+    const pool = E.PROPS.filter((x) => S.props[x].owner === ownerId && (!/^(rent|part)/.test(DEAL.kind) || E.CELLS[x].t === 'ent'));
+    if (!pool.length) w.append(f), f.append(el('div', 'muted', E.OFFER_MINE[DEAL.kind] ? 'У вас нет подходящего имущества.' : 'У ' + S.players[DEAL.to].name + ' нет подходящего имущества.'));
+    else {
+      if (!pool.includes(DEAL.pos)) { DEAL.pos = pool[0]; DEAL.sum = ''; DEAL.strike = ''; }
+      sel(E.OFFER_MINE[DEAL.kind] ? 'Ваше имущество' : 'Имущество ' + S.players[DEAL.to].name, pool.map((x) => [x, E.CELLS[x].n + (E.CELLS[x].t === 'ent' ? ' · ур. ' + S.props[x].level : '') + (S.props[x].mort ? ' · залог' : '') + ' · цена ' + fmt(E.CELLS[x].price)]), DEAL.pos, (v) => { DEAL.pos = +v; DEAL.sum = ''; DEAL.strike = ''; });
+      const c = E.CELLS[DEAL.pos];
+      num(SUMLBL[DEAL.kind], 'sum', /^(sell|buy)$/.test(DEAL.kind) ? c.price : /^rent/.test(DEAL.kind) ? E.c10(c.fee[S.props[DEAL.pos].level || 0] * .6) : /^part/.test(DEAL.kind) ? E.c10(c.price / 2) : E.c10(c.price * .1));
+      if (/^part/.test(DEAL.kind)) sel('Доля выручки', [[25, '25%'], [50, '50%']], DEAL.pct || 25, (v) => { DEAL.pct = +v; });
+      if (/^(rent|part)/.test(DEAL.kind)) num('Срок, кварталов (0 — бессрочно)', 'term', 0);
+      if (/^opt/.test(DEAL.kind)) { num('Цена выкупа, млн', 'strike', c.price); num('Последний раунд опциона', 'term', Math.min(S.rounds, S.round + 4)); }
+      w.append(f);
+      w.append(btn('Отправить предложение', () => g({ a: 'offer', to: DEAL.to, kind: DEAL.kind, pos: DEAL.pos, sum: +DEAL.sum || 0, term: +DEAL.term || 0, pct: DEAL.pct || 25, strike: +DEAL.strike || 0 }), 'pri wide'));
+    }
+  }
+  // торги — только своим имуществом и только в свой ход
+  if (mine && (S.stage === 'free' || (E.dueOf(me).length && !['auction', 'privat', 'confirm'].includes(S.stage)))) {
+    const own = E.PROPS.filter((x) => S.props[x].owner === me.id && !E.lockedByHolding(x));
+    w.append(el('div', 'sec', 'Выставить на торги'));
+    if (!own.length) w.append(el('div', 'muted', 'Нечего выставить: нет имущества или в отрасли стоит холдинг.'));
+    else {
+      const f = el('div', 'frm'); if (!own.includes(LOT.pos)) { LOT.pos = own[0]; LOT.min = ''; }
+      const l1 = el('label', null, 'Что продаёте'); const s1 = el('select'); own.forEach((x) => { const o = el('option', null, E.CELLS[x].n + ' · цена ' + fmt(E.CELLS[x].price)); o.value = x; if (x === LOT.pos) o.selected = true; s1.append(o); });
+      s1.onchange = () => { LOT.pos = +s1.value; LOT.min = ''; render(true); }; l1.append(s1); f.append(l1);
+      const l2 = el('label', null, 'Минимальная цена = старт торгов'); const i2 = el('input'); i2.type = 'number'; i2.inputMode = 'numeric'; i2.step = 10; i2.min = 10;
+      if (LOT.min === undefined || LOT.min === '') LOT.min = E.CELLS[LOT.pos].price; i2.value = LOT.min; i2.oninput = () => { LOT.min = i2.value; }; l2.append(i2); f.append(l2);
+      w.append(f);
+      w.append(btn('Выставить на торги', () => g({ a: 'lot', pos: LOT.pos, min: +LOT.min || 0 }), 'wide'));
+      w.append(el('div', 'muted', 'Торгуются все, кроме вас, по кругу от соседа слева. Деньги получаете вы. Если никто не дал минимальную цену — предприятие остаётся у вас.'));
+    }
+  }
+  return w;
+}
+// ---- мои контракты ----
+function contractsEl(S, me, mine) {
+  const cs = S.contracts.filter((c) => c.a === me.id || c.b === me.id);
+  const w = el('div', 'card col'); w.append(el('div', 'sec', 'Мои контракты'));
+  if (!cs.length) { w.append(el('div', 'muted', 'Контрактов нет. Аренда, доля партнёра и опцион заключаются в разделе «Сделки».')); return w; }
+  const term = (c) => c.term > 0 ? 'осталось ' + c.term + ' кв.' : 'бессрочно';
+  cs.forEach((c) => { const n = '«' + E.CELLS[c.pos].n + '»', o = S.players[c.a].name, b = S.players[c.b].name;
+    if (c.kind === 'rent') { const d = el('div', 'opt'); const l = el('div'); l.append(el('div', 'nm', 'Аренда ' + n)); l.append(el('div', 'sub', c.a === me.id ? 'вы сдаёте ' + b + ': он платит вам ' + fmt(c.sum) + ' за квартал, ' + term(c) : 'вы арендуете у ' + o + ': платите ' + fmt(c.sum) + ' за квартал, получаете плату клиентов и выручку, ' + term(c))); d.append(l); w.append(d); }
+    if (c.kind === 'part') { const d = el('div', 'opt'); const l = el('div'); l.append(el('div', 'nm', 'Партнёрство ' + n)); l.append(el('div', 'sub', (c.a === me.id ? b + ' получает ' : 'вы получаете ') + c.pct + '% выручки' + (c.a === me.id ? '' : ' от ' + o) + ' — сейчас ≈ ' + fmt(E.partIncome(c)) + ' за квартал, ' + term(c))); d.append(l); w.append(d); }
+    if (c.kind === 'opt') { const sp = c.strike || E.CELLS[c.pos].price;
+      if (c.b === me.id) opt(w, 'Опцион ' + n, 'вы можете выкупить у ' + o + ' за ' + fmt(sp) + ' до раунда ' + c.until, 'Выкупить ' + fmt(sp), () => g({ a: 'exercise', cid: c.id }), 'sm pri', !(mine && S.stage === 'free' && !E.dueOf(me).length) || me.cash < sp);
+      else { const d = el('div', 'opt'); const l = el('div'); l.append(el('div', 'nm', 'Опцион ' + n)); l.append(el('div', 'sub', b + ' может выкупить у вас за ' + fmt(sp) + ' до раунда ' + c.until + '. Пока опцион действует, холдинг в этой отрасли не строится.')); d.append(l); w.append(d); } } });
+  return w;
+}
+// ---- справка: куда приведут мои карты и что на каждой клетке ----
+function movesEl(S, me) {
+  const w = el('details', 'card'); w.append(el('summary', null, 'Куда приведут мои карты'));
+  if (S.active === me.id && S.stage === 'card') w.open = true;
+  me.hand.forEach((n) => { const to = (me.pos + n) % 40;
+    const d = el('div', 'opt'); const l = el('div'); l.append(el('div', 'nm', 'Карта ' + n + ' → ' + E.CELLS[to].n)); l.append(el('div', 'sub', cellInfo(S, me, to) + (me.pos + n >= 40 ? ' · по пути отчётный период' : ''))); d.append(l); w.append(d); });
+  const all = el('details'); all.append(el('summary', null, 'Все клетки поля'));
+  for (let i = 0; i < 40; i++) { const d = el('div', 'opt'); const l = el('div'); l.append(el('div', 'nm', i + '. ' + E.CELLS[i].n + (me.pos === i ? ' — вы здесь' : ''))); l.append(el('div', 'sub', cellInfo(S, me, i))); d.append(l); all.append(d); }
+  w.append(all);
+  return w;
+}
+// ---- мой журнал: строки, где упомянут игрок ----
+function journalEl(S, me) {
+  const w = el('details', 'card'); w.append(el('summary', null, 'Мой журнал'));
+  const esc = me.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); const re = new RegExp('(^|[^0-9A-Za-zА-Яа-яЁё])' + esc + '($|[^0-9A-Za-zА-Яа-яЁё])');
+  const rows = S.log.filter((x) => re.test(x.t)).slice(0, 40);
+  if (!rows.length) w.append(el('div', 'muted', 'Пока пусто'));
+  const l = el('div', 'log'); rows.forEach((x) => { const d = el('div'); d.append(el('b', null, 'р' + x.r + ' ')); d.append(document.createTextNode(x.t)); l.append(d); }); w.append(l);
+  return w;
+}
+// Отчёты: последний круг, вся партия, окупаемость предприятий
+function reportsEl(S, me) {
+  const w = el('div', 'card col'); w.append(el('div', 'sec', 'Отчёты'));
+  const reps = (S.qrep && S.qrep[me.id]) || [];
+  const last = reps[reps.length - 1];
+  if (last) {
+    const d = el('details'); const fresh = last.to === S.round && S.active === me.id;
+    if (fresh || S.over) d.open = true;
+    d.append(el('summary', null, 'Последний круг: раунды ' + last.from + '–' + last.to + (fresh ? ' — только что' : '')));
+    d.append(UI.ledTable(last.d));
+    if (reps.length > 1) { const prev = reps[reps.length - 2]; const op = (x) => E.GROUP_OF.operating.reduce((a, k) => a + (x.d[k] || 0), 0);
+      d.append(el('div', 'muted', 'Операционный итог: ' + UI.sgn(op(last)) + ' против ' + UI.sgn(op(prev)) + ' кругом раньше')); }
+    w.append(d);
+  } else w.append(el('div', 'muted', 'Отчёт за круг появится после вашего первого отчётного периода.'));
+  const all = el('details'); all.append(el('summary', null, 'За всю партию')); all.append(UI.ledTable(me.led || {})); if (S.over) all.open = true; w.append(all);
+  const pb = el('details'); pb.append(el('summary', null, 'Что окупилось')); pb.append(UI.paybackTable(S, me));
+  pb.append(el('div', 'muted', 'Вложено — покупка и уровни за вычетом проданных уровней. Принесло — выручка (доля от общей по кварталам), плата клиентов и деньги от продажи.'));
+  if (S.over) pb.open = true; w.append(pb);
+  return w;
+}
+function buzz(p) { if (navigator.vibrate) { try { navigator.vibrate(p); } catch (e) {} } }
+// последний раунд фазы: что изменится и что ещё можно успеть
+function phaseWarn(S, me) {
+  const nx = E.ECO[S.eco.next], d = el('div', 'warn'), fl = me.loans.filter((l) => !l.fixed).length, r2 = E.phR(nx.ph), pi = E.phaseInfo();
+  let t = '⚠ ' + (pi.next === 'sure' ? 'Со следующего раунда фаза сменится' : 'Со следующего раунда возможна смена фазы (шанс 1 из ' + pi.left + ')') + ': ' + nx.ph + ' «' + nx.n + '» — ' + UI.ecoDesc(nx) + '.';
+  if (fl && r2 !== E.rate()) t += ' При смене ставка по вашим плавающим кредитам (' + fl + ') станет ' + r2 + ' вместо ' + E.rate() + (r2 > E.rate() ? ' — погасить или зафиксировать на «Банке» можно уже сейчас.' : '.');
+  if (nx.ph === 'Кризис' && S.sanMode) { const n = E.PROPS.filter((x) => S.props[x].owner === me.id).length; t += ' В начале Кризиса — санация: каждый, у кого больше двух объектов, отдаёт банку один на выбор (компенсация 50%)' + (n >= E.SAN_MIN ? ' — у вас ' + n + ', продайте или обменяйте ненужное заранее.' : '.'); }
+  if (S.mkCards && S.mkCards.length) t += ' Перестанут действовать: ' + S.mkCards.map((i) => E.NEWS[i].n).join(', ') + '.';
+  d.textContent = t; d.style.margin = '0 0 8px'; return d;
+}
+// санация в начале Кризиса: все выбирают одновременно; свой выбор видно только себе, менять можно, пока не выбрали все
+function sanEl(S, me, box) {
+  const sa = S.san, mineNeed = sa.need.includes(me.id), my = sa.pick[me.id], wait = sa.need.filter((i) => sa.pick[i] === undefined && i !== me.id);
+  if (!mineNeed) { box.append(el('div', 'muted', me.bankrupt ? '' : 'Вас санация не касается: ' + (E.PROPS.filter((x) => S.props[x].owner === me.id).length < E.SAN_MIN ? 'у вас меньше трёх объектов.' : 'всё ваше — в отраслях с холдингом.'))); return; }
+  box.append(el('div', 'big', my === undefined ? 'Отдайте банку один объект' : 'Вы отдаёте «' + E.CELLS[my].n + '»'));
+  box.append(el('div', 'muted', my === undefined ? 'Компенсация — половина цены и уровней (за заложенный — ничего, залог снимается). Объект станет свободным. Соперники ваш выбор не видят.'
+    : (wait.length ? 'Ждём: ' + wait.map((i) => S.players[i].name).join(', ') + '. Пока не выбрали все, можно передумать.' : 'Все выбрали.')));
+  E.sanObjs(me).slice().sort((a, b) => E.sanLoss(me, a) - E.sanLoss(me, b)).forEach((x) => {
+    const c = E.CELLS[x], s = S.props[x], comp = E.sanComp(x), full = c.t === 'ent' && E.owns(me.id, c.group);
+    const sub = (c.group || (c.t === 'log' ? 'Логистика' : 'ЖКХ')) + (c.t === 'ent' ? ' · уровень ' + s.level : '') + (s.mort ? ' · в залоге' : '') + ' · компенсация ' + fmt(comp) + ' · капитал −' + fmt(E.sanWorthLoss(me, x)) + (full ? ' (с потерей +100 за целую отрасль)' : '');
+    const b = opt(box, c.n, sub, x === my ? 'Выбрано' : 'Отдать', () => g({ a: 'sanPick', pos: x }), x === my ? 'sm' : 'sm pri', x === my);
+  });
+}
+// действие вне хода: одно за раунд, пока соперник выбирает карты
+function reactEl(S, me) {
+  const w = el('div', 'card col'); w.append(el('div', 'sec', '⚡ Действие вне хода'));
+  if (me.react) { w.append(el('div', 'muted', 'Уже использовано в этом раунде — вернётся в начале вашего хода.')); return w; }
+  const a = S.players[S.active], left = [2, 3, 4, 5, 6, 7, 8, 9].filter((n) => !a.discard.includes(n));
+  const reach = {}; left.forEach((n) => { const to = (a.pos + n) % 40; if (S.props[to] && S.props[to].owner === me.id) (reach[to] = reach[to] || []).push(n); });
+  w.append(el('div', 'muted', 'Одно действие за раунд, пока ' + a.name + ' не сходил: построить уровень, выкупить из залога или сыграть карту из резерва. Ещё не сыграны: ' + left.join(', ') + '.'));
+  const mine = E.ENT_POS.filter((x) => S.props[x].owner === me.id).sort((x, y) => (reach[y] ? 1 : 0) - (reach[x] ? 1 : 0) || x - y);
+  if (!mine.length) { w.append(el('div', 'muted', 'Своих предприятий пока нет.')); return w; }
+  const free = Object.assign({}, me, { built: {} });
+  mine.forEach((x) => { const c = E.CELLS[x], s = S.props[x];
+    const d = el('div', 'opt'); const l = el('div'); l.append(el('div', 'nm', c.n + (reach[x] ? ' — достанет картой ' + reach[x].join(' или ') : '')));
+    l.append(el('div', 'sub', s.mort ? 'в залоге, выкуп ' + fmt(E.c10(c.price * 0.6)) : 'уровень ' + s.level + ', плата ' + fmt(E.fee(x, { id: -1 })))); d.append(l);
+    const r = el('div', 'row');
+    if (s.mort) { const b = btn('Выкупить', () => g({ a: 'react', kind: 'unmortgage', pos: x }), 'sm pri'); b.disabled = me.cash < E.c10(c.price * 0.6); r.append(b); }
+    else {
+      if (!E.buildWhy(free, x)) { const cost = E.buildCost(x); const cr = crNote(me, cost); const b = btn('Уровень за ' + fmt(cost) + (cr ? ' ' + cr : ''), () => g({ a: 'react', kind: 'build', pos: x, credit: !!cr }), 'sm pri'); b.disabled = me.ext || !E.afford(me, cost); r.append(b);
+        if (me.news.includes('subsidy')) r.append(btn('По субсидии ' + fmt(E.c10(cost / 2)) + (crNote(me, E.c10(cost / 2)) ? ' ' + crNote(me, E.c10(cost / 2)) : ''), () => g({ a: 'react', kind: 'build', pos: x, card: 'subsidy', credit: !!crNote(me, E.c10(cost / 2)) }), 'sm')); }
+      if (me.news.includes('marketing')) r.append(btn('Маркетинг ×2', () => g({ a: 'react', kind: 'marketing', pos: x }), 'sm'));
+    }
+    if (r.childNodes.length) { d.append(r); w.append(d); } });
+  if (w.childNodes.length === 2) w.append(el('div', 'muted', 'Сейчас нечего строить или выкупать.'));
+  return w;
+}
+function othersEl(S, id) {
+  const w = el('div', 'card col'); w.append(el('div', 'sec', 'Игроки'));
+  S.players.forEach((p) => { const d = el('div', 'row'); const dot = el('span', 'dot'); dot.style.background = UI.col(p); d.append(dot);
+    d.append(el('span', null, p.name + (p.id === id ? ' (вы)' : '') + (p.bankrupt ? ' — выбыл' : ''))); const sp = el('span'); sp.style.flex = '1'; d.append(sp);
+    if (p.id !== id && !p.bankrupt && !S.over && !(p.key && ONLINE.has(p.key))) d.append(el('span', 'net bad', 'не в сети'));
+    d.append(el('b', 'mono', fmt(p.cash))); d.style.fontSize = '14px'; w.append(d);
+    if (!p.bankrupt && !S.over) { const pl = UI.playedEl(p); pl.style.marginLeft = '18px'; w.append(pl); } });
+  w.append(el('div', 'muted', 'Раунд ' + S.round + ' из ' + S.rounds));
+  return w;
+}
+window.addEventListener('DOMContentLoaded', render);
+window.PH = { get G() { return G; }, send, g, key: KEY };
+</script>
+</body>
+</html>
