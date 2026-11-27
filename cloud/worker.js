@@ -27,7 +27,9 @@ export default {
       }
       return env.ROOMS.get(env.ROOMS.idFromName(room)).fetch(request);
     }
-    return env.ASSETS.fetch(request);   // сюда доходят только адреса, которых нет среди файлов web/
+    // голый адрес сайта → главная страница (html_handling "none" сам её не подставляет)
+    if (url.pathname === '/') return env.ASSETS.fetch(new Request(new URL('/index.html' + url.search, url.origin), request));
+    return env.ASSETS.fetch(request);
   },
 };
 
