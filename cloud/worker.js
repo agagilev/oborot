@@ -27,6 +27,15 @@ export default {
       }
       return env.ROOMS.get(env.ROOMS.idFromName(room)).fetch(request);
     }
+    // engine.js в web/ — исходник с заглушкой __ENT__: подставляем данные предприятий из ent.json,
+    // как это делает tools/build_web.py для ПК-хаба и ESP32 (отдельная сборка для облака не нужна)
+    if (url.pathname === '/engine.js') {
+      const get = (p) => env.ASSETS.fetch(new Request(new URL(p, url.origin)));
+      const [e, j] = await Promise.all([get('/engine.js'), get('/ent.json')]);
+      if (!e.ok || !j.ok) return new Response('engine.js или ent.json не найден', { status: 500 });
+      const body = (await e.text()).replace('__ENT__', (await j.text()).trim());
+      return new Response(body, { headers: { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' } });
+    }
     // голый адрес сайта → главная страница (html_handling "none" сам её не подставляет)
     if (url.pathname === '/') return env.ASSETS.fetch(new Request(new URL('/index.html' + url.search, url.origin), request));
     return env.ASSETS.fetch(request);
